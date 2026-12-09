@@ -92,7 +92,9 @@ def _payoff_chart(
 
     fig.add_hline(y=0.0, line_width=1.1, line_color="#64748B")
     fig.add_vline(x=payoff.spot_price, line_width=1.2, line_dash="dot", line_color="#E2E8F0", annotation_text="Spot", annotation_position="bottom")
-    fig.add_vline(x=payoff.breakeven, line_width=1.4, line_dash="dash", line_color="#F59E0B", annotation_text=f"Break-Even ${payoff.breakeven:,.2f}", annotation_position="top right")
+    fig.add_vline(x=payoff.breakeven, line_width=1.4, line_dash="dash", line_color="#F59E0B", annotation_text=f"BE ${payoff.breakeven:,.2f}", annotation_position="top right")
+    if payoff.breakeven_upper is not None:
+        fig.add_vline(x=payoff.breakeven_upper, line_width=1.4, line_dash="dash", line_color="#F59E0B", annotation_text=f"Upper BE ${payoff.breakeven_upper:,.2f}", annotation_position="top right")
     fig.add_vline(x=tfm_mid, line_width=1.2, line_dash="dot", line_color="#38BDF8")
 
     fig.update_layout(
@@ -276,7 +278,11 @@ def render_options_tab(
         "Defensive / Put-Heavy" if snap.put_call_oi_ratio > 1.15 else ("Bullish / Call-Heavy" if snap.put_call_oi_ratio < 0.75 else "Balanced")
     )
 
-    opt_tip = "Compares the live at-the-money (ATM) option straddle cost (what options traders expect) against TimesFM 2.5's calibrated 80% range over the exact trading days until expiration."
+    opt_tip = "Compares live ATM straddle pricing against TimesFM 2.5's calibrated 80% range, plus Eric's Bid-Ask % liquidity filter (L6 6.5), Ex-Dividend early-assignment check, and Earnings check."
+    liq_color = "#10B981" if snap.liquidity_grade.startswith("EXCELLENT") else ("#F43F5E" if snap.liquidity_grade.startswith("REJECT") else "#F59E0B")
+    ex_div_html = f'<span style="color:#F43F5E; font-weight:600;">⚠ {html.escape(snap.ex_dividend_warning)}</span>' if "risk" in snap.ex_dividend_warning else html.escape(snap.ex_dividend_warning)
+    earn_html = f'<span style="color:#F59E0B; font-weight:600;">⚠ {html.escape(snap.earnings_warning)}</span>' if "risk" in snap.earnings_warning else html.escape(snap.earnings_warning)
+
     st.markdown(
         f"""
         <div class="exec-card" style="border-left-color:{val_color};">
@@ -285,7 +291,8 @@ def render_options_tab(
           <ul>
             <li><b>Expiration Window:</b> <b>{snap.expiration}</b> ({snap.dte_calendar} calendar days · ~{snap.dte_trading} trading days).</li>
             <li><b>TimesFM Expected Price at Expiry:</b> Middle <b>${tfm_mid:,.2f}</b> · 80% Likely Range <b>${tfm_lo10:,.2f} – ${tfm_hi90:,.2f}</b>.</li>
-            <li><b>Options Market Sentiment:</b> Put/Call Open Interest Ratio = <b>{snap.put_call_oi_ratio:.2f}</b> ({sent_label}) · ATM Implied Volatility = <b>{snap.atm_iv_pct:.1f}%</b>.</li>
+            <li><b>Chain Quality & Liquidity Audit:</b> <span style="color:{liq_color}; font-weight:600;">{html.escape(snap.liquidity_grade)}</span> · Strike Spacing: <b>{snap.strike_spacing_pct:.2f}%</b> (ideal ≤ 1.0%) · Put/Call OI: <b>{snap.put_call_oi_ratio:.2f}</b> ({sent_label}).</li>
+            <li><b>Event & Early-Assignment Checks:</b> Ex-Dividend: {ex_div_html} · Earnings: {earn_html}</li>
           </ul>
           {asset_ref_html_fn([ticker], "About this underlying asset")}
         </div>
@@ -297,73 +304,127 @@ def render_options_tab(
     k1.metric("Spot Price", f"${snap.spot_price:,.2f}", f"ATM Strike ${snap.atm_strike:,.2f}", help="Current price of the underlying stock/ETF and nearest option strike.")
     k2.metric("Market Implied Move", f"±{snap.market_implied_move_pct:.1f}%", f"ATM Straddle ${snap.atm_straddle_dollars:.2f}", help="How much the options market expects the stock to move up or down by expiration (Call + Put ATM price).")
     k3.metric("TimesFM 80% Swing", f"±{tfm_half_width_pct:.1f}%", f"${tfm_lo10:,.0f} – ${tfm_hi90:,.0f}", help="Half-width of TimesFM 2.5's calibrated 10th-to-90th percentile price forecast over the same trading days.")
-    k4.metric("ATM Implied Vol (IV)", f"{snap.atm_iv_pct:.1f}%", "Market fear/uncertainty", help="Annualized volatility priced into near-the-money options. Higher IV = pricier option premiums.")
+    k4.metric("ATM Implied Vol (IV)", f"{snap.atm_iv_pct:.1f}%", f"Spread {snap.atm_spread_pct:.1f}%", help="Annualized volatility priced into near-the-money options (uses Brenner-Subrahmanyam straddle IV fallback overnight). Spread % = (Ask - Bid) / Bid.")
     k5.metric("Put / Call OI Ratio", f"{snap.put_call_oi_ratio:.2f}", sent_label, help="Total open Put contracts divided by open Call contracts. Above 1.15 shows heavy hedging/defensive positioning.")
 
-    # --- Interactive Strategy Payoff Simulator ---
+    # --- Interactive Strategy Payoff Simulator (9 Strategies + Verified Guardrails) ---
     st.divider()
     section_title_fn(
-        "Interactive Options Strategy Payoff Simulator",
-        "Pick a common strategy and live strike from the chain to see exact dollar cost/credit, break-even price, max risk, and how it overlaps with TimesFM's 80% expected price range.",
+        "Interactive Options Strategy Payoff Simulator & Risk Guardrails",
+        "Simulate 9 defined-risk, credit, income, and collar strategies using live Yahoo Finance strikes. Includes Pre-Trade Assignment Capital checks, IV valuation alignment, and Lesson 8.8 early-exit rules.",
     )
 
-    s1, s2, s3, s4 = st.columns([1.6, 1.3, 1.3, 0.9])
     strategy_help = {
-        "Long Call": "Bullish bet: pay upfront premium; max loss capped at premium paid; profits above break-even.",
-        "Long Put": "Bearish bet or portfolio crash insurance: pay upfront premium; profits if stock falls below break-even.",
-        "Covered Call": "Income strategy if you already own 100 shares/contract: collect cash now in exchange for capping upside above the strike.",
-        "Cash-Secured Put": "Get paid cash upfront while agreeing to buy 100 shares at a lower strike price if the stock dips.",
-        "Bull Call Spread": "Lower-cost bullish strategy: buy a lower-strike call and sell a higher-strike call to cut upfront cost and define both max gain and max loss.",
+        "Long Call": "Bullish debit bet: pay upfront premium; max loss capped at debit; profits above break-even. Best when IV is inexpensive vs. TimesFM.",
+        "Long Put": "Bearish debit bet or crash insurance: pay upfront premium; profits below break-even. Best when IV is inexpensive vs. TimesFM.",
+        "Covered Call": "Income strategy on 100 owned shares/contract: collect premium now in exchange for capping upside above the short call strike.",
+        "Cash-Secured Put": "Get paid cash upfront while agreeing to buy 100 shares at a lower strike if the stock dips.",
+        "Bull Call Spread": "Lower-cost bullish debit spread: long lower call + short higher call. Capped cost, capped profit; reduces IV crush exposure.",
+        "Bull Put Spread (Credit)": "Bullish/neutral income spread: short higher put + long lower protective put (same expiry). Best when IV looks expensive vs. TimesFM.",
+        "Bear Call Spread (Credit)": "Bearish/neutral income spread: short lower call + long higher protective call (same expiry). Always close before expiry to kill pin risk.",
+        "Iron Condor (Credit)": "Range-bound income trade combining a Bull Put below spot and Bear Call above spot (same expiry). Best when IV is rich and TimesFM expects a tight range.",
+        "Collar (Same-Expiry Protective)": "Own 100 shares + Long Put + Short Call with MATCHING expiration — creates a genuine hard floor without maturity-mismatch risk.",
     }
+
+    s1, s2, s3, s4 = st.columns([1.8, 1.2, 1.2, 0.8])
     with s1:
         strat = st.selectbox(
-            "Options Strategy",
+            "Options Strategy (9 Strategies)",
             list(strategy_help.keys()),
-            index=0,
+            index=5,
             key="opt_strat",
-            help="Choose a defined-risk or income strategy to inspect its exact dollar payoff at expiration.",
+            help="Choose from debit directional plays, credit income spreads, Iron Condors, or a true same-expiry protective Collar.",
         )
         st.caption(strategy_help[strat])
 
-    source_chain = snap.puts if strat in ("Long Put", "Cash-Secured Put") else snap.calls
-    near_chain = source_chain[
-        (source_chain["strike"] >= snap.spot_price * 0.80) & (source_chain["strike"] <= snap.spot_price * 1.20)
+    calls_near = snap.calls[
+        (snap.calls["strike"] >= snap.spot_price * 0.80) & (snap.calls["strike"] <= snap.spot_price * 1.20)
     ].sort_values("strike")
-    if near_chain.empty:
-        near_chain = source_chain.sort_values("strike")
-    strikes = [float(x) for x in near_chain["strike"].tolist()]
-    atm_pos = int(np.argmin(np.abs(np.asarray(strikes) - snap.spot_price)))
+    if calls_near.empty:
+        calls_near = snap.calls.sort_values("strike")
+    puts_near = snap.puts[
+        (snap.puts["strike"] >= snap.spot_price * 0.80) & (snap.puts["strike"] <= snap.spot_price * 1.20)
+    ].sort_values("strike")
+    if puts_near.empty:
+        puts_near = snap.puts.sort_values("strike")
 
-    with s2:
-        primary_strike = st.selectbox(
-            "Primary Strike ($)",
-            strikes,
-            index=atm_pos,
-            key="opt_k1",
-            help="The live contract strike price from Yahoo Finance's options chain.",
-        )
-        row1 = near_chain[near_chain["strike"] == primary_strike].iloc[0]
-        prem1 = max(float(row1["mid"]), 0.05)
+    call_strikes = [float(x) for x in calls_near["strike"].tolist()]
+    put_strikes = [float(x) for x in puts_near["strike"].tolist()]
+    c_atm_idx = int(np.argmin(np.abs(np.asarray(call_strikes) - snap.spot_price)))
+    p_atm_idx = int(np.argmin(np.abs(np.asarray(put_strikes) - snap.spot_price)))
 
-    sec_strike = None
+    def _mid_for(df_c: pd.DataFrame, k: float) -> float:
+        sub = df_c[df_c["strike"] == k]
+        return max(float(sub["mid"].iloc[0]), 0.05) if not sub.empty else 0.05
+
+    sec_strike: float | None = None
     prem2 = 0.0
-    with s3:
-        if strat == "Bull Call Spread":
-            higher_strikes = [k for k in strikes if k > primary_strike]
-            if higher_strikes:
-                sec_strike = st.selectbox(
-                    "Short Call Strike ($)",
-                    higher_strikes,
-                    index=min(2, len(higher_strikes) - 1),
-                    key="opt_k2",
-                    help="The higher strike call you sell to reduce upfront cost (caps profit above this price).",
-                )
-                row2 = near_chain[near_chain["strike"] == sec_strike].iloc[0]
-                prem2 = max(float(row2["mid"]), 0.01)
-            else:
-                st.info("Select a lower primary strike to build a spread.")
-        else:
-            st.metric("Live Option Mid Price", f"${prem1:,.2f} / sh", f"${prem1 * 100:,.0f} per contract", help="Midpoint between live Bid and Ask price (1 option contract controls 100 shares).")
+    third_strike: float | None = None
+    prem3 = 0.0
+    fourth_strike: float | None = None
+    prem4 = 0.0
+
+    if strat in ("Long Call", "Covered Call"):
+        with s2:
+            primary_strike = st.selectbox("Call Strike ($)", call_strikes, index=min(c_atm_idx + (1 if strat == "Covered Call" else 0), len(call_strikes) - 1), key="opt_k1", help="Selected call strike from the live options chain.")
+            prem1 = _mid_for(calls_near, primary_strike)
+        with s3:
+            st.metric("Live Call Mid", f"${prem1:,.2f}/sh", f"${prem1*100:,.0f}/contract", help="Midpoint of live Bid and Ask.")
+    elif strat in ("Long Put", "Cash-Secured Put"):
+        with s2:
+            primary_strike = st.selectbox("Put Strike ($)", put_strikes, index=max(p_atm_idx - (1 if strat == "Cash-Secured Put" else 0), 0), key="opt_k1", help="Selected put strike from the live options chain.")
+            prem1 = _mid_for(puts_near, primary_strike)
+        with s3:
+            st.metric("Live Put Mid", f"${prem1:,.2f}/sh", f"${prem1*100:,.0f}/contract", help="Midpoint of live Bid and Ask.")
+    elif strat == "Bull Call Spread":
+        with s2:
+            primary_strike = st.selectbox("Long Call Strike ($)", call_strikes, index=c_atm_idx, key="opt_k1", help="Lower strike call you buy.")
+            prem1 = _mid_for(calls_near, primary_strike)
+        with s3:
+            higher = [k for k in call_strikes if k > primary_strike] or call_strikes
+            sec_strike = st.selectbox("Short Call Strike ($)", higher, index=min(2, len(higher) - 1), key="opt_k2", help="Higher strike call you sell to lower cost.")
+            prem2 = _mid_for(calls_near, sec_strike)
+    elif strat == "Bull Put Spread (Credit)":
+        with s2:
+            default_sp = max(p_atm_idx - 2, 0)
+            primary_strike = st.selectbox("Short Put Strike ($)", put_strikes, index=default_sp, key="opt_k1", help="Higher OTM put you sell to collect credit (usually placed near TimesFM's 10% downside band).")
+            prem1 = _mid_for(puts_near, primary_strike)
+        with s3:
+            lower = [k for k in put_strikes if k < primary_strike] or put_strikes
+            sec_strike = st.selectbox("Long Put Wing ($)", lower, index=max(len(lower) - 2, 0), key="opt_k2", help="Lower protective put you buy to cap maximum loss.")
+            prem2 = _mid_for(puts_near, sec_strike)
+    elif strat == "Bear Call Spread (Credit)":
+        with s2:
+            default_sc = min(c_atm_idx + 2, len(call_strikes) - 1)
+            primary_strike = st.selectbox("Short Call Strike ($)", call_strikes, index=default_sc, key="opt_k1", help="Lower OTM call you sell to collect credit (usually placed near TimesFM's 90% upside band).")
+            prem1 = _mid_for(calls_near, primary_strike)
+        with s3:
+            higher = [k for k in call_strikes if k > primary_strike] or call_strikes
+            sec_strike = st.selectbox("Long Call Wing ($)", higher, index=min(1, len(higher) - 1), key="opt_k2", help="Higher protective call you buy to cap maximum loss.")
+            prem2 = _mid_for(calls_near, sec_strike)
+    elif strat == "Collar (Same-Expiry Protective)":
+        with s2:
+            primary_strike = st.selectbox("Long Put Floor ($)", put_strikes, index=max(p_atm_idx - 1, 0), key="opt_k1", help="Protective put strike establishing a true hard downside floor through expiration.")
+            prem1 = _mid_for(puts_near, primary_strike)
+        with s3:
+            higher = [k for k in call_strikes if k > primary_strike] or call_strikes
+            sec_strike = st.selectbox("Short Call Cap ($)", higher, index=min(2, len(higher) - 1), key="opt_k2", help="OTM call sold with the EXACT SAME expiration to help finance the protective put.")
+            prem2 = _mid_for(calls_near, sec_strike)
+    else:  # Iron Condor (Credit)
+        with s2:
+            primary_strike = st.selectbox("Short Put ($)", put_strikes, index=max(p_atm_idx - 2, 0), key="opt_k1", help="Short put defining the lower edge of the profit zone.")
+            prem1 = _mid_for(puts_near, primary_strike)
+            lower_p = [k for k in put_strikes if k < primary_strike] or put_strikes
+            sec_strike = st.selectbox("Long Put Wing ($)", lower_p, index=max(len(lower_p) - 2, 0), key="opt_k2", help="Protective lower put capping downside risk.")
+            prem2 = _mid_for(puts_near, sec_strike)
+        with s3:
+            higher_sc = [k for k in call_strikes if k > primary_strike] or call_strikes
+            default_sc_ic = min(2, len(higher_sc) - 1)
+            third_strike = st.selectbox("Short Call ($)", higher_sc, index=default_sc_ic, key="opt_k3", help="Short call defining the upper edge of the profit zone.")
+            prem3 = _mid_for(calls_near, third_strike)
+            higher_lc = [k for k in call_strikes if k > third_strike] or call_strikes
+            fourth_strike = st.selectbox("Long Call Wing ($)", higher_lc, index=min(1, len(higher_lc) - 1), key="opt_k4", help="Protective upper call capping upside risk.")
+            prem4 = _mid_for(calls_near, fourth_strike)
 
     with s4:
         contracts = st.number_input(
@@ -384,20 +445,57 @@ def render_options_tab(
         contracts=int(contracts),
         strike_secondary=sec_strike,
         premium_secondary=prem2,
+        strike_third=third_strike,
+        premium_third=prem3,
+        strike_fourth=fourth_strike,
+        premium_fourth=prem4,
         tfm_mid_price=tfm_mid,
         tfm_lo10_price=tfm_lo10,
         tfm_hi90_price=tfm_hi90,
     )
 
-    p1, p2, p3, p4, p5 = st.columns(5)
+    p1, p2, p3, p4, p5, p6 = st.columns(6)
     cf_lbl = "Upfront Cost (Debit)" if payoff.net_cash_flow < 0 else "Upfront Income (Credit)"
     p1.metric(cf_lbl, f"${abs(payoff.net_cash_flow):,.0f}", f"{contracts} contract(s)", help="Total cash paid (debit) or received (credit) when opening this position.")
-    p2.metric("Break-Even Price", f"${payoff.breakeven:,.2f}", f"{((payoff.breakeven/snap.spot_price)-1)*100:+.1f}% from spot", help="The stock price at expiration where profit/loss is exactly $0.")
+    be_text = f"${payoff.breakeven:,.2f}" if payoff.breakeven_upper is None else f"${payoff.breakeven:,.0f}–${payoff.breakeven_upper:,.0f}"
+    p2.metric("Break-Even(s)", be_text, f"{((payoff.breakeven/snap.spot_price)-1)*100:+.1f}% from spot", help="Stock price(s) at expiration where profit/loss equals $0.")
     p3.metric("Max Profit", "Unlimited" if payoff.max_profit is None else f"${payoff.max_profit:,.0f}", "At expiration", help="Maximum possible dollar profit at expiration.")
-    p4.metric("Max Risk / Loss", "Unlimited" if payoff.max_loss is None else f"-${abs(payoff.max_loss):,.0f}", "Worst-case at expiry", help="Maximum dollar loss if the stock moves completely against this position.")
-    p5.metric("TimesFM Prob. of Profit", f"{payoff.prob_profit_pct:.1f}%", "Modeled from q10–q90", help="Estimated probability of finishing profitable at expiration using TimesFM's calibrated price distribution.")
+    rr_sub = f"{payoff.risk_reward_ratio:.1f}:1 Risk/Reward" if payoff.risk_reward_ratio is not None else "Defined risk"
+    p4.metric("Max Risk / Loss", "Unlimited" if payoff.max_loss is None else f"-${abs(payoff.max_loss):,.0f}", rr_sub, help="Maximum dollar loss at expiration (and Risk-to-Reward ratio).")
+    p5.metric("TimesFM Prob. Profit", f"{payoff.prob_profit_pct:.1f}%", "From q10–q90 cone", help="Estimated probability of finishing profitable at expiration using TimesFM 2.5's calibrated distribution.")
+    p6.metric(
+        "Assignment Capital",
+        f"${payoff.assignment_capital:,.0f}" if payoff.assignment_capital > 0 else "$0",
+        "Pre-trade check (L6)",
+        help="Worst-case stock capital required if short options are assigned (OptionsANIMAL L6 6.1 pre-trade capital check).",
+    )
+
+    # Smart Guardrails & Verified Exit Playbook Card (combining TimesFM + best OA lessons, blocking OA traps)
+    guardrail_notes: list[str] = []
+    if payoff.is_credit and iv_ratio < 0.85:
+        guardrail_notes.append("⚠️ **IV Mismatch Warning:** You selected a **credit/income** strategy, but options currently look **Inexpensive** vs. TimesFM's expected move — selling cheap volatility is poor risk/reward.")
+    if (not payoff.is_credit) and iv_ratio > 1.20:
+        guardrail_notes.append("⚠️ **IV Mismatch Warning:** You selected a **long debit** strategy while options look **Expensive** vs. TimesFM — consider a vertical spread or waiting for lower IV to avoid IV crush.")
+    if payoff.risk_reward_ratio is not None and payoff.risk_reward_ratio > 4.0 and payoff.is_credit:
+        guardrail_notes.append(f"⚠️ **High Negative Skew ({payoff.risk_reward_ratio:.1f}:1):** One max loss wipes out {payoff.risk_reward_ratio:.1f} winners — consider widening credit or tightening strikes.")
+    if payoff.is_credit:
+        early_tp = abs(payoff.net_cash_flow) * 0.60
+        guardrail_notes.append(
+            f"✅ **OTM Time-Decay & Pin-Risk Rule (L8 8.8 + L3 3.4):** Take profits early around **50–65% of max credit (~${early_tp:,.0f})** and **close at least 3–5 days before expiration** — never let short spreads expire Friday."
+        )
+    else:
+        guardrail_notes.append(
+            "✅ **Disciplined Exit Rule:** Avoid asymmetric +20% profit / -50% loss traps; size strictly so max debit risk fits within 1–2% of your account and exit or re-evaluate independently rather than sunk-cost rolling."
+        )
+    if "risk" in snap.ex_dividend_warning and strat in ("Covered Call", "Bear Call Spread (Credit)", "Iron Condor (Credit)", "Collar (Same-Expiry Protective)"):
+        guardrail_notes.append(f"⚠️ **Ex-Dividend Assignment Alert:** {snap.ex_dividend_warning}")
+    if "risk" in snap.earnings_warning:
+        guardrail_notes.append(f"⚠️ **Earnings Event Alert:** {snap.earnings_warning}")
 
     st.caption(payoff.summary)
+    for note in guardrail_notes:
+        st.markdown(f"- {note}")
+
     st.plotly_chart(_payoff_chart(payoff, tfm_mid, tfm_lo10, tfm_hi90, ticker, exp_choice), use_container_width=True)
 
     # --- IV Smile & Live Chain Explorer ---

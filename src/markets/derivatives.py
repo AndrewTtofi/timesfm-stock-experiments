@@ -166,6 +166,11 @@ class OptionsChainSnapshot:
     atm_iv_pct: float
     put_call_oi_ratio: float
     put_call_vol_ratio: float
+    atm_spread_pct: float
+    strike_spacing_pct: float
+    liquidity_grade: str
+    ex_dividend_warning: str
+    earnings_warning: str
     calls: pd.DataFrame
     puts: pd.DataFrame
 
@@ -238,6 +243,58 @@ def fetch_options_snapshot(ticker: str, expiration: str) -> OptionsChainSnapshot
     pc_oi = (put_oi / call_oi) if call_oi > 0 else 1.0
     pc_vol = (put_vol / call_vol) if call_vol > 0 else 1.0
 
+    # OptionsANIMAL L6 6.5 liquidity & chain quality audit (Bid-Ask % and Strike Spacing %)
+    spread_pcts: list[float] = []
+    for row_df in (atm_c, atm_p):
+        if not row_df.empty:
+            b = float(row_df["bid"].fillna(0).iloc[0])
+            a = float(row_df["ask"].fillna(0).iloc[0])
+            if b > 0 and a >= b:
+                spread_pcts.append(((a - b) / b) * 100.0)
+    atm_spread_pct = float(np.mean(spread_pcts)) if spread_pcts else 0.0
+
+    unique_strikes = np.sort(calls["strike"].dropna().unique())
+    near_strikes = unique_strikes[(unique_strikes >= spot * 0.90) & (unique_strikes <= spot * 1.10)]
+    if len(near_strikes) >= 2 and spot > 0:
+        spacing_pct = float((np.median(np.diff(near_strikes)) / spot) * 100.0)
+    else:
+        spacing_pct = 0.0
+
+    if not spread_pcts:
+        liq_grade = "UNVERIFIED (Market Closed · Zero Overnight Bid/Ask)"
+    elif atm_spread_pct <= 2.0 and (call_oi + put_oi) >= 500:
+        liq_grade = f"EXCELLENT ({atm_spread_pct:.1f}% spread)"
+    elif atm_spread_pct <= 5.0:
+        liq_grade = f"USABLE ({atm_spread_pct:.1f}% spread)"
+    elif atm_spread_pct <= 10.0:
+        liq_grade = f"CAUTION ({atm_spread_pct:.1f}% spread — noticeable slippage)"
+    else:
+        liq_grade = f"REJECT ({atm_spread_pct:.1f}% spread — too illiquid)"
+
+    # Ex-Dividend & Earnings warnings prior to expiration
+    ex_div_warn = "None before expiration"
+    earn_warn = "None before expiration"
+    try:
+        cal = t.calendar
+        if isinstance(cal, dict):
+            ex_d = cal.get("Ex-Dividend Date")
+            if ex_d is not None:
+                ex_ts = pd.Timestamp(ex_d)
+                if ex_ts.tz is not None:
+                    ex_ts = ex_ts.tz_localize(None)
+                if now_date <= ex_ts <= exp_date:
+                    ex_div_warn = f"Ex-Dividend on {ex_ts.strftime('%Y-%m-%d')} — ITM short calls risk early assignment!"
+            ed = cal.get("Earnings Date")
+            if ed:
+                first_ed = ed[0] if isinstance(ed, (list, tuple)) else ed
+                ed_ts = pd.Timestamp(first_ed)
+                if ed_ts.tz is not None:
+                    ed_ts = ed_ts.tz_localize(None)
+                if now_date <= ed_ts <= exp_date:
+                    earn_warn = f"Earnings on {ed_ts.strftime('%Y-%m-%d')} — binary gap / IV crush risk!"
+    except Exception:
+        pass
+
     return OptionsChainSnapshot(
         ticker=sym,
         spot_price=spot,
@@ -252,6 +309,11 @@ def fetch_options_snapshot(ticker: str, expiration: str) -> OptionsChainSnapshot
         atm_iv_pct=atm_iv_pct,
         put_call_oi_ratio=pc_oi,
         put_call_vol_ratio=pc_vol,
+        atm_spread_pct=atm_spread_pct,
+        strike_spacing_pct=spacing_pct,
+        liquidity_grade=liq_grade,
+        ex_dividend_warning=ex_div_warn,
+        earnings_warning=earn_warn,
         calls=calls,
         puts=puts,
     )
@@ -266,10 +328,14 @@ class OptionStrategyPayoff:
     max_profit: float | None  # None = unlimited
     max_loss: float | None    # None = unlimited
     breakeven: float
+    breakeven_upper: float | None
+    assignment_capital: float
+    risk_reward_ratio: float | None  # abs(max_loss) / max_profit when both bounded
     prob_profit_pct: float
     price_grid: np.ndarray
     pnl_grid: np.ndarray
     summary: str
+    is_credit: bool
 
 
 def compute_option_payoff(
@@ -280,13 +346,20 @@ def compute_option_payoff(
     contracts: int = 1,
     strike_secondary: float | None = None,
     premium_secondary: float = 0.0,
+    strike_third: float | None = None,
+    premium_third: float = 0.0,
+    strike_fourth: float | None = None,
+    premium_fourth: float = 0.0,
     tfm_mid_price: float | None = None,
     tfm_lo10_price: float | None = None,
     tfm_hi90_price: float | None = None,
 ) -> OptionStrategyPayoff:
-    """Compute expiration P&L curve, break-even, max gain/loss, and TimesFM-modeled profit probability."""
+    """Compute expiration P&L curve, break-even(s), assignment capital, and TimesFM profit probability."""
     mult = 100.0 * max(1, int(contracts))
-    grid = np.linspace(spot_price * 0.72, spot_price * 1.28, 220)
+    grid = np.linspace(spot_price * 0.72, spot_price * 1.28, 240)
+    be_upper: float | None = None
+    is_credit = False
+    assignment_cap = 0.0
 
     if strategy == "Long Call":
         pnl = (np.maximum(grid - strike_primary, 0.0) - premium_primary) * mult
@@ -294,7 +367,7 @@ def compute_option_payoff(
         max_loss = -premium_primary * mult
         max_profit = None
         be = strike_primary + premium_primary
-        profit_above = True
+        prob_mode = "above"
         summary = f"Pay ${abs(net_cf):,.0f} for {contracts} call(s) at ${strike_primary:,.2f}. Profits if price finishes above ${be:,.2f}."
     elif strategy == "Long Put":
         pnl = (np.maximum(strike_primary - grid, 0.0) - premium_primary) * mult
@@ -302,25 +375,28 @@ def compute_option_payoff(
         max_loss = -premium_primary * mult
         max_profit = (strike_primary - premium_primary) * mult
         be = strike_primary - premium_primary
-        profit_above = False
-        summary = f"Pay ${abs(net_cf):,.0f} for {contracts} put(s) at ${strike_primary:,.2f}. Profits if price drops below ${be:,.2f} (or hedges shares)."
+        prob_mode = "below"
+        summary = f"Pay ${abs(net_cf):,.0f} for {contracts} put(s) at ${strike_primary:,.2f}. Profits if price drops below ${be:,.2f}."
     elif strategy == "Covered Call":
-        # Own 100 shares/contract at spot + sell call at strike_primary
         pnl = ((grid - spot_price) + premium_primary - np.maximum(grid - strike_primary, 0.0)) * mult
         net_cf = premium_primary * mult
         max_profit = ((strike_primary - spot_price) + premium_primary) * mult
         max_loss = -(spot_price - premium_primary) * mult
         be = spot_price - premium_primary
-        profit_above = True
-        summary = f"Collect ${net_cf:,.0f} upfront income on {int(mult)} shares. Profit capped at ${max_profit:,.0f} above ${strike_primary:,.2f}; lowers break-even to ${be:,.2f}."
+        assignment_cap = spot_price * mult
+        is_credit = True
+        prob_mode = "above"
+        summary = f"Collect ${net_cf:,.0f} income on {int(mult)} shares (${assignment_cap:,.0f} stock capital). Profit capped at ${max_profit:,.0f} above ${strike_primary:,.2f}; break-even ${be:,.2f}."
     elif strategy == "Cash-Secured Put":
         pnl = (premium_primary - np.maximum(strike_primary - grid, 0.0)) * mult
         net_cf = premium_primary * mult
         max_profit = premium_primary * mult
         max_loss = -(strike_primary - premium_primary) * mult
         be = strike_primary - premium_primary
-        profit_above = True
-        summary = f"Collect ${net_cf:,.0f} income to wait to buy shares at ${strike_primary:,.2f}. Profitable anywhere above ${be:,.2f}."
+        assignment_cap = strike_primary * mult
+        is_credit = True
+        prob_mode = "above"
+        summary = f"Collect ${net_cf:,.0f} income to wait to buy shares at ${strike_primary:,.2f} (${assignment_cap:,.0f} assignment cash required). Profitable above ${be:,.2f}."
     elif strategy == "Bull Call Spread":
         k2 = strike_secondary if (strike_secondary is not None and strike_secondary > strike_primary) else strike_primary * 1.05
         debit = max(premium_primary - premium_secondary, 0.05)
@@ -329,23 +405,113 @@ def compute_option_payoff(
         max_loss = -debit * mult
         max_profit = ((k2 - strike_primary) - debit) * mult
         be = strike_primary + debit
-        profit_above = True
-        summary = f"Pay ${abs(net_cf):,.0f} net debit (Long ${strike_primary:,.2f} / Short ${k2:,.2f} Call). Max profit ${max_profit:,.0f}; break-even ${be:,.2f}."
+        prob_mode = "above"
+        summary = f"Pay ${abs(net_cf):,.0f} debit (Long ${strike_primary:,.2f} / Short ${k2:,.2f} Call). Max profit ${max_profit:,.0f}; break-even ${be:,.2f}."
+    elif strategy == "Bull Put Spread (Credit)":
+        # Short higher put (primary) + Long lower put (secondary)
+        k_long = strike_secondary if (strike_secondary is not None and strike_secondary < strike_primary) else strike_primary * 0.95
+        credit = max(premium_primary - premium_secondary, 0.05)
+        width = max(strike_primary - k_long, 0.5)
+        pnl = (credit - np.maximum(strike_primary - grid, 0.0) + np.maximum(k_long - grid, 0.0)) * mult
+        net_cf = credit * mult
+        max_profit = credit * mult
+        max_loss = -(width - credit) * mult
+        be = strike_primary - credit
+        assignment_cap = strike_primary * mult
+        is_credit = True
+        prob_mode = "above"
+        summary = (
+            f"Collect ${net_cf:,.0f} credit (Short ${strike_primary:,.2f} / Long ${k_long:,.2f} Put). "
+            f"Max risk ${abs(max_loss):,.0f}; break-even ${be:,.2f}. Close before expiry to avoid ${assignment_cap:,.0f} pin/assignment exposure."
+        )
+    elif strategy == "Bear Call Spread (Credit)":
+        # Short lower call (primary) + Long higher call (secondary)
+        k_long = strike_secondary if (strike_secondary is not None and strike_secondary > strike_primary) else strike_primary * 1.05
+        credit = max(premium_primary - premium_secondary, 0.05)
+        width = max(k_long - strike_primary, 0.5)
+        pnl = (credit - np.maximum(grid - strike_primary, 0.0) + np.maximum(grid - k_long, 0.0)) * mult
+        net_cf = credit * mult
+        max_profit = credit * mult
+        max_loss = -(width - credit) * mult
+        be = strike_primary + credit
+        assignment_cap = strike_primary * mult
+        is_credit = True
+        prob_mode = "below"
+        summary = (
+            f"Collect ${net_cf:,.0f} credit (Short ${strike_primary:,.2f} / Long ${k_long:,.2f} Call). "
+            f"Max risk ${abs(max_loss):,.0f}; break-even ${be:,.2f}. Close before expiry to eliminate short-stock pin risk."
+        )
+    elif strategy == "Iron Condor (Credit)":
+        # Primary = Short Put, Secondary = Long Put (< primary), Third = Short Call (> primary), Fourth = Long Call (> third)
+        k_sp = strike_primary
+        k_lp = strike_secondary if (strike_secondary is not None and strike_secondary < k_sp) else k_sp * 0.96
+        k_sc = strike_third if (strike_third is not None and strike_third > k_sp) else spot_price * 1.05
+        k_lc = strike_fourth if (strike_fourth is not None and strike_fourth > k_sc) else k_sc * 1.04
+        credit = max((premium_primary - premium_secondary) + (premium_third - premium_fourth), 0.10)
+        put_w = max(k_sp - k_lp, 0.5)
+        call_w = max(k_lc - k_sc, 0.5)
+        max_w = max(put_w, call_w)
+        pnl = (
+            credit
+            - np.maximum(k_sp - grid, 0.0)
+            + np.maximum(k_lp - grid, 0.0)
+            - np.maximum(grid - k_sc, 0.0)
+            + np.maximum(grid - k_lc, 0.0)
+        ) * mult
+        net_cf = credit * mult
+        max_profit = credit * mult
+        max_loss = -(max_w - credit) * mult
+        be = k_sp - credit
+        be_upper = k_sc + credit
+        assignment_cap = max(k_sp, k_sc) * mult
+        is_credit = True
+        prob_mode = "between"
+        summary = (
+            f"Collect ${net_cf:,.0f} total credit (Put Spread ${k_lp:,.0f}/${k_sp:,.0f} + Call Spread ${k_sc:,.0f}/${k_lc:,.0f}). "
+            f"Profits if price stays between ${be:,.2f} and ${be_upper:,.2f}. Max risk ${abs(max_loss):,.0f}."
+        )
+    elif strategy == "Collar (Same-Expiry Protective)":
+        # Own 100 shares at spot + Long Put at strike_primary (cost premium_primary) + Short Call at strike_secondary (credit premium_secondary)
+        k_put = strike_primary
+        k_call = strike_secondary if (strike_secondary is not None and strike_secondary > k_put) else spot_price * 1.05
+        net_opt_cf = premium_secondary - premium_primary  # positive = net credit, negative = net debit
+        net_basis = spot_price - net_opt_cf
+        pnl = ((grid - spot_price) + np.maximum(k_put - grid, 0.0) - np.maximum(grid - k_call, 0.0) + net_opt_cf) * mult
+        net_cf = net_opt_cf * mult
+        max_profit = (k_call - net_basis) * mult
+        max_loss = -(net_basis - k_put) * mult
+        be = net_basis
+        assignment_cap = spot_price * mult
+        is_credit = net_opt_cf > 0
+        prob_mode = "above"
+        summary = (
+            f"True same-expiry Collar on {int(mult)} shares (${assignment_cap:,.0f} stock): Long ${k_put:,.2f} Put + Short ${k_call:,.2f} Call. "
+            f"Hard floor at ${k_put:,.2f} (true max loss ${abs(max_loss):,.0f}), capped upside ${max_profit:,.0f} above ${k_call:,.2f}."
+        )
     else:
         raise ValueError(f"Unsupported strategy={strategy!r}")
 
-    # Modeled probability of profit using lognormal distribution calibrated to TimesFM's 10%-90% price cone
+    # Modeled probability of profit calibrated to TimesFM's 10%-90% price cone
     mid_p = tfm_mid_price if (tfm_mid_price and tfm_mid_price > 0) else spot_price
     lo_p = tfm_lo10_price if (tfm_lo10_price and tfm_lo10_price > 0) else spot_price * 0.92
     hi_p = tfm_hi90_price if (tfm_hi90_price and tfm_hi90_price > 0) else spot_price * 1.08
     z90 = 1.2815515655446004
     log_sigma = max((np.log(hi_p) - np.log(lo_p)) / (2.0 * z90), 1e-4)
     log_mu = np.log(mid_p)
-    if be > 0:
+
+    if prob_mode == "between" and be > 0 and be_upper is not None and be_upper > be:
+        p_lo = norm.cdf((np.log(be) - log_mu) / log_sigma)
+        p_hi = norm.cdf((np.log(be_upper) - log_mu) / log_sigma)
+        prob = (p_hi - p_lo) * 100.0
+    elif be > 0:
         z_be = (np.log(be) - log_mu) / log_sigma
-        prob = (1.0 - norm.cdf(z_be)) * 100.0 if profit_above else norm.cdf(z_be) * 100.0
+        prob = (1.0 - norm.cdf(z_be)) * 100.0 if prob_mode == "above" else norm.cdf(z_be) * 100.0
     else:
-        prob = 100.0 if profit_above else 0.0
+        prob = 100.0 if prob_mode == "above" else 0.0
+
+    rr_val: float | None = None
+    if max_profit is not None and max_profit > 0 and max_loss is not None:
+        rr_val = round(abs(max_loss) / max_profit, 2)
 
     return OptionStrategyPayoff(
         strategy=strategy,
@@ -355,10 +521,14 @@ def compute_option_payoff(
         max_profit=None if max_profit is None else float(max_profit),
         max_loss=None if max_loss is None else float(max_loss),
         breakeven=float(be),
+        breakeven_upper=None if be_upper is None else float(be_upper),
+        assignment_capital=float(assignment_cap),
+        risk_reward_ratio=rr_val,
         prob_profit_pct=float(np.clip(prob, 0.0, 100.0)),
         price_grid=grid,
         pnl_grid=pnl,
         summary=summary,
+        is_credit=is_credit,
     )
 
 
