@@ -385,18 +385,12 @@ def render_autopilot_tab(
 
         # Overall Plain-English Queue Summary Box
         st.markdown(
-            f"""
-            <div style="background:#0A1B1A; border:1px solid rgba(16,185,129,0.45); border-radius:10px; padding:12px 16px; margin-bottom:12px;">
-              <div style="color:#34D399; font-weight:700; font-size:0.82rem; text-transform:uppercase; letter-spacing:0.04em; margin-bottom:4px;">
-                Big Picture — If You Approve All {len(layman_list)} Trade(s) Below
-              </div>
-              <div style="font-size:0.93rem; color:#F1F5F9;">
-                You would invest about <b>${tot_buy_in:,.0f}</b> total across <b>{len(layman_list)}</b> asset(s).
-                If everything reaches its goal, you could gain around <b style="color:#10B981;">+${tot_pot_gain:,.0f}</b>.
-                If everything goes wrong and hits its automatic safety brake (stop-loss), your loss is designed to stop near <b style="color:#EF4444;">-${tot_pot_loss:,.0f}</b>.
-              </div>
-            </div>
-            """,
+            '<div style="background:#0A1B1A; border:1px solid rgba(16,185,129,0.45); border-radius:10px; padding:12px 16px; margin-bottom:12px;">'
+            f'<div style="color:#34D399; font-weight:700; font-size:0.82rem; text-transform:uppercase; letter-spacing:0.04em; margin-bottom:4px;">Big Picture — If You Approve All {len(layman_list)} Trade(s) Below</div>'
+            f'<div style="font-size:0.93rem; color:#F1F5F9;">You would invest about <b>${tot_buy_in:,.0f}</b> total across <b>{len(layman_list)}</b> asset(s). '
+            f'If everything reaches its goal, you could gain around <b style="color:#10B981;">+${tot_pot_gain:,.0f}</b>. '
+            f'If everything goes wrong and hits its automatic safety brake (stop-loss), your loss is designed to stop near <b style="color:#EF4444;">-${tot_pot_loss:,.0f}</b>.</div>'
+            '</div>',
             unsafe_allow_html=True,
         )
 
@@ -424,58 +418,55 @@ def render_autopilot_tab(
             act_friendly = f"BUY {sym} ({asset_name(sym)})" if is_buy else f"SELL / TRIM {sym} ({asset_name(sym)})"
 
             if is_buy:
-                boxes_html = f"""
-                <div style="display:grid; grid-template-columns: repeat(3, 1fr); gap:8px; margin:9px 0;">
-                  <div style="background:#0B1220; border:1px solid #1E293B; border-radius:8px; padding:8px 10px;">
-                    <div style="font-size:0.74rem; color:#94A3B8;">Money Going In</div>
-                    <div style="font-size:1.05rem; font-weight:800; color:#F8FAFC;">${notional:,.0f}</div>
-                    <div style="font-size:0.74rem; color:#94A3B8;">~{exp['shares']:.3f} shares @ ${float(row['price']):,.2f}</div>
-                  </div>
-                  <div style="background:#0A1B14; border:1px solid rgba(16,185,129,0.35); border-radius:8px; padding:8px 10px;">
-                    <div style="font-size:0.74rem; color:#6EE7B7;">Could Gain (If Right)</div>
-                    <div style="font-size:1.05rem; font-weight:800; color:#10B981;">+${float(exp['gain_dollars']):,.0f} (+{float(exp['gain_pct']):.1f}%)</div>
-                    <div style="font-size:0.74rem; color:#94A3B8;">Goal price: ${float(row['take_profit'] or 0):,.2f}</div>
-                  </div>
-                  <div style="background:#1B0D10; border:1px solid rgba(239,68,68,0.35); border-radius:8px; padding:8px 10px;">
-                    <div style="font-size:0.74rem; color:#FCA5A5;">Could Lose (Safety Brake)</div>
-                    <div style="font-size:1.05rem; font-weight:800; color:#EF4444;">-${float(exp['loss_dollars']):,.0f} (-{float(exp['loss_pct']):.1f}%)</div>
-                    <div style="font-size:0.74rem; color:#94A3B8;">Auto-stop price: ${float(row['stop_loss'] or 0):,.2f}</div>
-                  </div>
-                </div>
-                """
+                boxes_html = (
+                    '<div style="display:grid; grid-template-columns: repeat(3, 1fr); gap:8px; margin:9px 0;">'
+                    '<div style="background:#0B1220; border:1px solid #1E293B; border-radius:8px; padding:8px 10px;">'
+                    '<div style="font-size:0.74rem; color:#94A3B8;">Money Going In</div>'
+                    f'<div style="font-size:1.05rem; font-weight:800; color:#F8FAFC;">${notional:,.0f}</div>'
+                    f'<div style="font-size:0.74rem; color:#94A3B8;">~{exp["shares"]:.3f} shares @ ${float(row["price"]):,.2f}</div>'
+                    '</div>'
+                    '<div style="background:#0A1B14; border:1px solid rgba(16,185,129,0.35); border-radius:8px; padding:8px 10px;">'
+                    '<div style="font-size:0.74rem; color:#6EE7B7;">Could Gain (If Right)</div>'
+                    f'<div style="font-size:1.05rem; font-weight:800; color:#10B981;">+${float(exp["gain_dollars"]):,.0f} (+{float(exp["gain_pct"]):.1f}%)</div>'
+                    f'<div style="font-size:0.74rem; color:#94A3B8;">Goal price: ${float(row["take_profit"] or 0):,.2f}</div>'
+                    '</div>'
+                    '<div style="background:#1B0D10; border:1px solid rgba(239,68,68,0.35); border-radius:8px; padding:8px 10px;">'
+                    '<div style="font-size:0.74rem; color:#FCA5A5;">Could Lose (Safety Brake)</div>'
+                    f'<div style="font-size:1.05rem; font-weight:800; color:#EF4444;">-${float(exp["loss_dollars"]):,.0f} (-{float(exp["loss_pct"]):.1f}%)</div>'
+                    f'<div style="font-size:0.74rem; color:#94A3B8;">Auto-stop price: ${float(row["stop_loss"] or 0):,.2f}</div>'
+                    '</div>'
+                    '</div>'
+                )
             else:
-                boxes_html = f"""
-                <div style="background:#0B1220; border:1px solid #1E293B; border-radius:8px; padding:8px 10px; margin:9px 0; font-size:0.86rem;">
-                  <b>Moving ${notional:,.0f} back into safe cash</b> (reduces market risk).
-                </div>
-                """
+                boxes_html = (
+                    '<div style="background:#0B1220; border:1px solid #1E293B; border-radius:8px; padding:8px 10px; margin:9px 0; font-size:0.86rem;">'
+                    f'<b>Moving ${notional:,.0f} back into safe cash</b> (reduces market risk).'
+                    '</div>'
+                )
 
             c_card, c_btns = st.columns([3.85, 1.15])
             with c_card:
-                st.markdown(
-                    f"""<div class="exec-card" style="border-left-color:{col_c}; padding:13px 16px; margin-bottom:10px;">
-                      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:6px;">
-                        <span>{_badge(act_friendly, col_c)}</span>
-                        <span style="font-size:0.78rem; color:#94A3B8;">
-                          #{pid} · {html.escape(str(row['created_at']))} ·
-                          <a href="{links['yahoo']}" target="_blank" style="color:#38BDF8; text-decoration:none;">Yahoo ↗</a> ·
-                          <a href="{links['google']}" target="_blank" style="color:#38BDF8; text-decoration:none;">Google ↗</a> ·
-                          <a href="{links['tradingview']}" target="_blank" style="color:#10B981; text-decoration:none;">Chart ↗</a>
-                        </span>
-                      </div>
-                      <div style="background:#0F172A; border-left:3px solid #38BDF8; padding:7px 10px; border-radius:6px; font-size:0.84rem; color:#E2E8F0; margin-bottom:6px;">
-                        <b>What is {html.escape(sym)}?</b> {html.escape(str(exp['what_it_is']))}
-                      </div>
-                      {boxes_html}
-                      <ul style="font-size:0.84rem; color:#CBD5E1; margin:4px 0 0 18px; line-height:1.5;">
-                        <li><b>Why the AI picked it:</b> {_md_b(str(exp['why_plain']))}</li>
-                        <li><b>What could go right:</b> {_md_b(str(exp['outcome_plain']))}</li>
-                        <li><b>What could go wrong (Risk):</b> {_md_b(str(exp['risk_plain']))}</li>
-                        <li><b>How bumpy is it?</b> {html.escape(str(exp['bumpiness']))} · {html.escape(str(exp['news_plain']))}</li>
-                      </ul>
-                    </div>""",
-                    unsafe_allow_html=True,
+                card_html = (
+                    f'<div class="exec-card" style="border-left-color:{col_c}; padding:13px 16px; margin-bottom:10px;">'
+                    '<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:6px;">'
+                    f'<span>{_badge(act_friendly, col_c)}</span>'
+                    f'<span style="font-size:0.78rem; color:#94A3B8;">#{pid} · {html.escape(str(row["created_at"]))} · '
+                    f'<a href="{links["yahoo"]}" target="_blank" style="color:#38BDF8; text-decoration:none;">Yahoo ↗</a> · '
+                    f'<a href="{links["google"]}" target="_blank" style="color:#38BDF8; text-decoration:none;">Google ↗</a> · '
+                    f'<a href="{links["tradingview"]}" target="_blank" style="color:#10B981; text-decoration:none;">Chart ↗</a>'
+                    '</span></div>'
+                    '<div style="background:#0F172A; border-left:3px solid #38BDF8; padding:7px 10px; border-radius:6px; font-size:0.84rem; color:#E2E8F0; margin-bottom:6px;">'
+                    f'<b>What is {html.escape(sym)}?</b> {html.escape(str(exp["what_it_is"]))}'
+                    '</div>'
+                    f'{boxes_html}'
+                    '<ul style="font-size:0.84rem; color:#CBD5E1; margin:4px 0 0 18px; line-height:1.5;">'
+                    f'<li><b>Why the AI picked it:</b> {_md_b(str(exp["why_plain"]))}</li>'
+                    f'<li><b>What could go right:</b> {_md_b(str(exp["outcome_plain"]))}</li>'
+                    f'<li><b>What could go wrong (Risk):</b> {_md_b(str(exp["risk_plain"]))}</li>'
+                    f'<li><b>How bumpy is it?</b> {html.escape(str(exp["bumpiness"]))} · {html.escape(str(exp["news_plain"]))}</li>'
+                    '</ul></div>'
                 )
+                st.markdown(card_html, unsafe_allow_html=True)
             with c_btns:
                 st.write("")
                 st.write("")
