@@ -409,7 +409,7 @@ def render_trade_desk_tab(
             mode_label=snap.broker_name,
         )
         try:
-            statuses = send_alert_message(msg, discord_payload=discord_payload)
+            statuses = send_alert_message(msg, discord_payload=discord_payload, channel="market_alerts")
             st.success(" · ".join(statuses))
         except Exception as exc:
             st.error(f"Alert delivery failed: {exc}")

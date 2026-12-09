@@ -189,6 +189,15 @@ class AutopilotStore:
             )
             return int(cur.lastrowid)
 
+    def has_pending_proposal(self, ticker: str, action: str) -> bool:
+        """True if a PENDING proposal for this ticker+action is already awaiting a decision."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM pending_proposals WHERE ticker = ? AND action = ? AND status = 'PENDING' LIMIT 1",
+                (ticker.strip().upper(), action.upper()),
+            ).fetchone()
+        return row is not None
+
     def list_proposals(self, status: str | None = "PENDING") -> pd.DataFrame:
         with self._connect() as conn:
             if status:
