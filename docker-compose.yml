@@ -1,0 +1,30 @@
+services:
+  timesfm:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        PYTORCH_INDEX_URL: ${PYTORCH_INDEX_URL:-https://download.pytorch.org/whl/cu128}
+    image: timesfm-stock-experiments:latest
+    container_name: timesfm-stock-experiments
+    working_dir: /workspace
+    shm_size: "4gb"
+    environment:
+      - HF_HOME=/root/.cache/huggingface
+      - HF_TOKEN=${HF_TOKEN:-}
+      - MPLBACKEND=Agg
+      - PYTHONPATH=/workspace
+    volumes:
+      - .:/workspace
+      - hf_cache:/root/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  hf_cache:
+    name: timesfm_hf_cache

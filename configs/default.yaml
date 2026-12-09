@@ -1,0 +1,67 @@
+experiment:
+  name: "timesfm_2p5_daily_log_returns"
+  seed: 42
+  output_dir: "outputs"
+
+data:
+  tickers:
+    - "SPY"
+    - "QQQ"
+    - "AAPL"
+  start_date: "2015-01-01"
+  end_date: null # null = latest available trading day
+  cache_dir: "data"
+  use_cache: true
+  auto_adjust: true
+
+target:
+  # Supported: "log_return", "close", "realized_vol"
+  type: "log_return"
+  realized_vol_window: 20
+
+model:
+  # Supported: "timesfm_2p5", "timesfm_3p0" (placeholder for future multivariate/covariate experiments)
+  name: "timesfm_2p5"
+  repo_id: "google/timesfm-2.5-200m-pytorch"
+  max_context: 512
+  max_horizon: 32
+  normalize_inputs: true
+  use_continuous_quantile_head: true
+  force_flip_invariance: true
+  infer_is_positive: false
+  fix_quantile_crossing: true
+  torch_compile: false
+  batch_size: 32
+
+baselines:
+  moving_average_window: 20
+  volatility_window: 60
+
+walk_forward:
+  # "rolling" uses fixed context_length; "expanding" uses all history up to max_context
+  window_mode: "rolling"
+  context_length: 256
+  horizon: 5
+  step_size: 5
+  min_train_length: 256
+  # Evaluation regimes for slicing metrics without look-ahead
+  regimes:
+    - name: "pre_covid_bull"
+      start: "2016-01-01"
+      end: "2019-12-31"
+    - name: "covid_shock_and_rebound"
+      start: "2020-01-01"
+      end: "2021-12-31"
+    - name: "rate_hike_bear_2022"
+      start: "2022-01-01"
+      end: "2022-12-31"
+    - name: "ai_cycle_2023_plus"
+      start: "2023-01-01"
+      end: "2027-12-31"
+
+strategy:
+  # Supported: "long_flat", "long_short"
+  mode: "long_flat"
+  signal_threshold: 0.0
+  transaction_cost_bps: 5.0
+  annualization_factor: 252
