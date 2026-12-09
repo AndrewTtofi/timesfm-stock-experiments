@@ -477,7 +477,14 @@ def _render_stocks_planner(
                             "upside_90": round(p.scenario.upside_90_final, 2),
                             "prob_profit": round(p.scenario.prob_profit, 1),
                             "holdings": [
-                                {"ticker": h.ticker, "weight_pct": h.weight_pct, "dollars": h.dollars, "role": h.role}
+                                {
+                                    "ticker": h.ticker,
+                                    "weight_pct": h.weight_pct,
+                                    "dollars": h.dollars,
+                                    "entry_price": h.current_price,
+                                    "shares": h.shares,
+                                    "role": h.role,
+                                }
                                 for h in p.holdings
                             ],
                         }

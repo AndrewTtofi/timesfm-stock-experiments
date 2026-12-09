@@ -52,3 +52,31 @@ def test_experiments_log_crud_and_search(tmp_path: Path) -> None:
 
     log.delete_experiment(id2)
     assert len(log.list_experiments()) == 1
+
+
+def test_live_tracker_option_leg_parser_and_closed_pnl() -> None:
+    from src.trading.live_tracker import _parse_option_legs, mark_derivatives_position_live
+
+    legs = _parse_option_legs("Long $130P / Short $120P (Debit $4.19)")
+    assert legs == [("Long", 130.0, "P"), ("Short", 120.0, "P")]
+
+    closed = mark_derivatives_position_live(
+        {
+            "status": "CLOSED",
+            "asset_type": "Options",
+            "ticker": "NVDA",
+            "strategy": "Bear Put Spread",
+            "direction": "Bearish",
+            "legs_summary": "Long $130P / Short $120P (Debit $4.19)",
+            "expiration": "2027-01-15",
+            "contracts": 1.0,
+            "entry_spot": 129.86,
+            "capital_reserved": 419.0,
+            "realized_pnl": 120.0,
+        },
+        price_cache={"NVDA": 125.0},
+    )
+    assert closed.invested == 419.0
+    assert closed.current_value == 539.0
+    assert closed.pnl_dollars == 120.0
+    assert abs(closed.pnl_pct - 28.64) < 0.05
