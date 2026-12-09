@@ -592,7 +592,7 @@ def dispatch_all_parallel_challenges_to_discord(
             )
         top_cls = items[0].asset_class
         payload = {
-            "username": f"TimesFM {top_cls.title()} Desk",
+            "username": f"Sentinel AI · {top_cls.title()} Desk",
             "embeds": [
                 {
                     "title": f"📡 {label} · {top_cls.title()} Channel ({len(items)} Active)",
@@ -623,7 +623,7 @@ def dispatch_all_parallel_challenges_to_discord(
         )
     bm_ref = ranked[0]
     lb_payload = {
-        "username": "TimesFM Challenge Leaderboard",
+        "username": "Sentinel AI · Leaderboard",
         "embeds": [
             {
                 "title": f"🏆 Parallel Experiments Leaderboard — {label}",
@@ -651,7 +651,7 @@ def dispatch_all_parallel_challenges_to_discord(
     hit_txt = f"{sc['hit_rate_pct']:.1f}%" if sc.get("hit_rate_pct") is not None else "Pending maturation"
     b80_txt = f"{sc['band_80_pct']:.1f}%" if sc.get("band_80_pct") is not None else "Pending maturation"
     led_payload = {
-        "username": "TimesFM Prediction Ledger",
+        "username": "Sentinel AI · Prediction Ledger",
         "embeds": [
             {
                 "title": f"🎯 Live AI Prediction Report Card — {label}",

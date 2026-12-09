@@ -255,8 +255,9 @@ def approve_proposal(
             tp_txt = f"${float(prop['take_profit']):,.2f}" if prop.get("take_profit") else "None"
             send_alert_message(
                 msg,
+                channel="autopilot",
                 discord_payload={
-                    "username": "TimesFM Autopilot Execution",
+                    "username": "Sentinel AI · Execution",
                     "embeds": [
                         {
                             "title": f"✅ Order Filled [{tag_lbl}]: {side} {sym} (${notional:,.0f})",
@@ -354,8 +355,9 @@ def trigger_master_kill_switch(
         try:
             send_alert_message(
                 f"🚨 **MASTER KILL-SWITCH TRIGGERED**\n{summary}",
+                channel="market_alerts",
                 discord_payload={
-                    "username": "TimesFM Autopilot Guard",
+                    "username": "Sentinel AI · Guard",
                     "embeds": [
                         {
                             "title": "🚨 Master Kill-Switch Activated",
@@ -494,7 +496,7 @@ def send_daily_discord_briefing(
         0x10B981 if ((alp_info["day_pnl"] >= 0) if alp_info else (snap.total_return_pct >= 0)) else 0xF59E0B
     )
     payload = {
-        "username": "TimesFM Autopilot Desk",
+        "username": "Sentinel AI · Autopilot",
         "embeds": [
             {
                 "title": f"📊 {label} ({c.account_mode} · {c.mode})",
@@ -505,7 +507,7 @@ def send_daily_discord_briefing(
         ],
     }
     plain = f"{label} ({c.account_mode}/{c.mode}): VIX={vix.regime}, SPY=${spy_live:,.2f}"
-    return send_alert_message(plain, discord_payload=payload)
+    return send_alert_message(plain, discord_payload=payload, channel="daily_briefings")
 
 
 def run_autopilot_cycle(
@@ -786,8 +788,9 @@ def run_autopilot_cycle(
         try:
             send_alert_message(
                 f"🤖 **Autopilot Update:** {summary_line}",
+                channel="autopilot",
                 discord_payload={
-                    "username": "TimesFM Autopilot",
+                    "username": "Sentinel AI · Autopilot",
                     "embeds": [
                         {
                             "title": f"🤖 Autopilot Cycle Report ({c.mode})",

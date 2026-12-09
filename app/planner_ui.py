@@ -168,7 +168,7 @@ def _plan_discord_payload(plan: RecommendedPlan, inputs: PlannerInputs) -> dict[
             }
         )
     return {
-        "username": "TimesFM Investment Planner",
+        "username": "Sentinel AI · Planner",
         "embeds": [
             {
                 "title": f"Recommended Stock/ETF Plan: {plan.title} (${inputs.amount:,.0f})",
@@ -211,7 +211,7 @@ def _options_discord_payload(plan: RecommendedOptionsPlan) -> dict[str, object]:
             }
         )
     return {
-        "username": "TimesFM Options Planner",
+        "username": "Sentinel AI · Options",
         "embeds": [
             {
                 "title": f"Options Plan: {plan.title} (${plan.budget:,.0f})",
@@ -253,7 +253,7 @@ def _futures_discord_payload(plan: RecommendedFuturesPlan) -> dict[str, object]:
             }
         )
     return {
-        "username": "TimesFM Futures Planner",
+        "username": "Sentinel AI · Futures",
         "embeds": [
             {
                 "title": f"Futures Plan: {plan.title} (${plan.budget:,.0f})",
@@ -744,7 +744,7 @@ def _render_stocks_planner(
             f"{h.ticker} {h.weight_pct:.0f}% (${h.dollars:,.0f})" for h in chosen.holdings
         )
         try:
-            statuses = send_alert_message(plain_txt, discord_payload=payload)
+            statuses = send_alert_message(plain_txt, discord_payload=payload, channel="stock_plans")
             st.info(" · ".join(statuses))
         except Exception as exc:
             st.error(f"Discord post failed: {exc}")
@@ -1102,7 +1102,7 @@ def _render_options_planner(
         payload = _options_discord_payload(chosen)
         plain = f"{chosen.title}: " + "; ".join(f"{t.ticker} {t.strategy} {t.legs_summary}" for t in chosen.trades)
         try:
-            statuses = send_alert_message(plain, discord_payload=payload)
+            statuses = send_alert_message(plain, discord_payload=payload, channel="options")
             st.info(" · ".join(statuses))
         except Exception as exc:
             st.error(f"Discord post failed: {exc}")
@@ -1450,7 +1450,7 @@ def _render_futures_planner(
         payload = _futures_discord_payload(chosen)
         plain = f"{chosen.title}: " + "; ".join(f"{p.side} {p.trade_symbol} ({p.mode})" for p in chosen.positions)
         try:
-            statuses = send_alert_message(plain, discord_payload=payload)
+            statuses = send_alert_message(plain, discord_payload=payload, channel="futures")
             st.info(" · ".join(statuses))
         except Exception as exc:
             st.error(f"Discord post failed: {exc}")

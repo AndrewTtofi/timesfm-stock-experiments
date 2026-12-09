@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import html
 import json
 import time
@@ -70,9 +71,11 @@ from src.models.timesfm_2p5 import TimesFM2p5Forecaster
 OUTPUTS_ROOT = Path("outputs")
 DEFAULT_CONFIG_PATH = Path("configs/default.yaml")
 
+_SENTINEL_ICON_PATH = Path("assets/sentinel_icon.png")
+
 st.set_page_config(
-    page_title="TimesFM Market Intelligence",
-    page_icon="◆",
+    page_title="Sentinel AI — Market Intelligence",
+    page_icon=str(_SENTINEL_ICON_PATH) if _SENTINEL_ICON_PATH.exists() else "◆",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
@@ -422,12 +425,25 @@ def render_header() -> bool:
     mkt_tip = "Regular US stock trading is 9:30 AM – 4:00 PM New York time (Mon–Fri). Crypto like BTC-USD updates 24/7."
     acct_tip = "Switch between DEMO (Virtual Paper Money) and LIVE (Real Brokerage API) inside the Autopilot tab."
 
-    st.markdown(
-        f"## TimesFM Market Intelligence {info_icon_html('Hover over any (i) icon across this dashboard for a plain-English explanation of what each metric, chart, or control does.', open_down=True)}",
-        unsafe_allow_html=True,
+    logo_b64 = ""
+    if _SENTINEL_ICON_PATH.exists():
+        logo_b64 = base64.b64encode(_SENTINEL_ICON_PATH.read_bytes()).decode("ascii")
+    logo_img = (
+        f'<img src="data:image/png;base64,{logo_b64}" width="44" height="44" '
+        'style="border-radius:10px; border:1px solid rgba(16,185,129,0.4); box-shadow:0 0 14px rgba(16,185,129,0.22); vertical-align:middle; margin-right:12px;" />'
+        if logo_b64
+        else ""
     )
-    st.caption(
-        "Live probabilistic market analysis, plain-English Q&A, and custom portfolio scenario modeling powered by Google TimesFM 2.5."
+    st.markdown(
+        '<div style="display:flex; align-items:center; margin-bottom:2px;">'
+        f'{logo_img}'
+        '<div>'
+        f'<div style="font-size:1.75rem; font-weight:800; letter-spacing:-0.02em; color:#F8FAFC; line-height:1.15;">Sentinel AI '
+        f'<span style="font-size:0.92rem; font-weight:500; color:#94A3B8; margin-left:6px;">Market Intelligence</span>'
+        f'{info_icon_html("Hover over any (i) icon across Sentinel AI for a plain-English explanation of what each metric, chart, or control does.", open_down=True)}</div>'
+        '<div style="font-size:0.86rem; color:#94A3B8; margin-top:2px;">Autonomous probabilistic investing, plain-English risk guardrails, and live parallel challenges powered by Google TimesFM 2.5.</div>'
+        '</div></div>',
+        unsafe_allow_html=True,
     )
     st.markdown(
         f"""

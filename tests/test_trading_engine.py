@@ -114,7 +114,7 @@ def test_discord_rich_embed_payload_structure() -> None:
         drawdown_pct=0.0,
         mode_label="Paper Advisory",
     )
-    assert payload["username"] == "TimesFM Trade Desk"
+    assert payload["username"] == "Sentinel AI · Trade Desk"
     assert len(payload["embeds"]) == 1
     embed = payload["embeds"][0]
     assert embed["color"] == 0x10B981
