@@ -32,7 +32,7 @@ def render_experiments_tab(
     broker = LocalPaperBroker()
     stock_pos = broker.get_positions_raw()
     ledger = LivePredictionLedger()
-    ledger_df = ledger.load_all()
+    ledger_df = ledger.get_all(limit=10_000)
     backtest_dirs = (
         sorted(
             [p for p in OUTPUTS_ROOT.iterdir() if p.is_dir() and (p / "predictions.parquet").exists()],
