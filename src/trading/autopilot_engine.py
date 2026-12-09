@@ -5,9 +5,11 @@ from datetime import datetime, timezone
 
 import pandas as pd
 
+from app.analytics import asset_category, asset_description, asset_links, asset_name
 from src.evaluation.prediction_ledger import LivePredictionLedger
 from src.models.timesfm_2p5 import TimesFM2p5Forecaster
 from src.trading.alerts import send_alert_message
+from src.trading.plain_english import explain_autopilot_proposal_layman
 from src.trading.autopilot_state import (
     AutopilotConfig,
     AutopilotStore,
@@ -51,6 +53,7 @@ class AutopilotCycleResult:
     deriv_exits_triggered: int = 0
     predictions_graded: int = 0
     proposals_queued: int = 0
+    new_proposals: int = 0  # queued proposals that were not already PENDING (drives Discord alerts)
     auto_trades_executed: int = 0
     news_blocks: int = 0
     actions_taken: list[str] = field(default_factory=list)
@@ -228,6 +231,51 @@ def approve_proposal(
 
     st_db.mark_proposal(prop_id, "APPROVED")
     st_db.log_event("EXECUTION", msg, severity="WARNING" if acct_mode == "LIVE" else "SUCCESS")
+
+    # Send plain-English execution confirmation card to Discord
+    if c.send_discord_alerts:
+        try:
+            exp = explain_autopilot_proposal_layman(
+                ticker=sym,
+                action=action,
+                notional_dollars=notional,
+                price=live_p,
+                stop_loss=prop["stop_loss"],
+                take_profit=prop["take_profit"],
+                confluence_score=float(prop.get("confluence_score") or 0.0),
+                news_status=str(prop.get("news_status") or ""),
+                asset_full_name=asset_name(sym),
+                asset_plain_desc=asset_description(sym),
+                asset_category=asset_category(sym),
+            )
+            links = asset_links(sym)
+            tag_lbl = "🔴 LIVE REAL MONEY" if acct_mode == "LIVE" else ("🔵 ALPACA PAPER" if c.use_alpaca_paper else "🔵 LOCAL PAPER")
+            stop_txt = f"${float(prop['stop_loss']):,.2f}" if prop.get("stop_loss") else "None"
+            tp_txt = f"${float(prop['take_profit']):,.2f}" if prop.get("take_profit") else "None"
+            send_alert_message(
+                msg,
+                discord_payload={
+                    "username": "TimesFM Autopilot Execution",
+                    "embeds": [
+                        {
+                            "title": f"✅ Order Filled [{tag_lbl}]: {side} {sym} (${notional:,.0f})",
+                            "description": (
+                                f"**What is {sym}?** {exp['what_it_is']}\n\n"
+                                f"• **Money Going In:** `${notional:,.0f}` (~`{exp['shares']:.3f}` shares @ `${live_p:,.2f}`)\n"
+                                f"• **Could Gain (Goal {tp_txt}):** `+$ {float(exp['gain_dollars']):,.0f}` (`+{float(exp['gain_pct']):.1f}%`)\n"
+                                f"• **Could Lose (Safety Brake {stop_txt}):** `-${float(exp['loss_dollars']):,.0f}` (`-{float(exp['loss_pct']):.1f}%`)\n"
+                                f"• **Ride & News:** {exp['bumpiness']} · {exp['news_plain']}\n"
+                                f"[Yahoo Finance]({links['yahoo']}) · [TradingView]({links['tradingview']})"
+                            ),
+                            "color": 0xEF4444 if acct_mode == "LIVE" else 0x10B981,
+                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                        }
+                    ],
+                },
+            )
+        except Exception:
+            pass
+
     return msg
 
 
@@ -339,9 +387,18 @@ def send_daily_discord_briefing(
     macro = evaluate_macro_calendar_shield()
     drift = evaluate_model_drift_guard(led)
 
+    # Pull live Alpaca Paper/Live account if active, else Local SQLite Paper
+    alp_info = None
+    if c.account_mode.upper() == "LIVE" or c.use_alpaca_paper:
+        try:
+            alp_info = get_alpaca_account_info(c.account_mode.upper())
+        except Exception:
+            alp_info = None
+
     pos_raw = bk.get_positions_raw()
     live_prices = {sym: fetch_realtime_quote(sym, fallback=p["avg_cost"])[0] for sym, p in pos_raw.items()}
     snap = bk.get_snapshot(live_prices, record_history=False)
+    spy_live, spy_feed = fetch_realtime_quote("SPY", fallback=0.0)
 
     deriv_open = dj.list_positions(status="OPEN")
     deriv_pnl = 0.0
@@ -356,49 +413,84 @@ def send_daily_discord_briefing(
     sc = led.get_scorecard()
     hit_txt = f"{sc['hit_rate_pct']:.1f}%" if sc.get("hit_rate_pct") is not None else "Pending"
 
+    fields: list[dict[str, object]] = [
+        {
+            "name": "🛡️ Today's Plain-English Safety Checks",
+            "value": (
+                f"**Market Mood:** `{vix.regime}` — {vix.summary}\n"
+                f"**Big News / Fed Days:** `{macro.status}` — {macro.summary}\n"
+                f"**AI Report Card:** `{drift.status}` — {drift.summary}\n"
+                f"**S&P 500 Benchmark (`SPY`):** `${spy_live:,.2f}` ({spy_feed})"
+            ),
+            "inline": False,
+        }
+    ]
+
+    if alp_info is not None:
+        pos_lines = []
+        for p in alp_info.get("positions", [])[:8]:
+            sym_p = str(p.get("symbol", ""))
+            mv = float(p.get("market_value") or 0.0)
+            upl = float(p.get("unrealized_pl") or 0.0)
+            upl_pct = float(p.get("unrealized_plpc") or 0.0) * 100.0
+            pos_lines.append(f"`{sym_p}`: `${mv:,.0f}` (`{upl:+,.2f}` / `{upl_pct:+.1f}%`)")
+        pos_summary = " · ".join(pos_lines) if pos_lines else "No open positions yet (100% cash)"
+        fields.append(
+            {
+                "name": f"💼 Alpaca {alp_info['account_mode']} Account (`{alp_info['account_number']}`)",
+                "value": (
+                    f"**Total Value:** `${alp_info['equity']:,.2f}` · **Cash:** `${alp_info['cash']:,.2f}` · "
+                    f"**Today's Move:** `${alp_info['day_pnl']:+,.2f}` (`{alp_info['day_pnl_pct']:+.2f}%`)\n"
+                    f"**Holdings ({alp_info['positions_count']}):** {pos_summary}"
+                ),
+                "inline": False,
+            }
+        )
+    else:
+        fields.append(
+            {
+                "name": "💼 Local Stock/ETF Paper Portfolio",
+                "value": (
+                    f"**Equity:** `${snap.total_equity:,.2f}` · **Cash:** `${snap.cash:,.2f}` · "
+                    f"**Return:** `{snap.total_return_pct:+.2f}%` · **Drawdown:** `{snap.drawdown_pct:.2f}%`"
+                ),
+                "inline": False,
+            }
+        )
+
+    fields.extend(
+        [
+            {
+                "name": "📐 Options & Futures Paper Book",
+                "value": (
+                    f"**Open Positions:** `{len(deriv_open)}` · **Capital Reserved:** `${deriv_inv:,.2f}` · "
+                    f"**Est. Live P&L:** `${deriv_pnl:+,.2f}`"
+                ),
+                "inline": False,
+            },
+            {
+                "name": "🎯 Live AI Prediction Report Card",
+                "value": f"**Total Logged:** `{sc['total']}` · **Graded:** `{sc['graded']}` · **Direction Hit Rate:** `{hit_txt}`",
+                "inline": False,
+            },
+        ]
+    )
+
+    eq_color = 0xEF4444 if c.kill_switch_active else (
+        0x10B981 if ((alp_info["day_pnl"] >= 0) if alp_info else (snap.total_return_pct >= 0)) else 0xF59E0B
+    )
     payload = {
         "username": "TimesFM Autopilot Desk",
         "embeds": [
             {
-                "title": f"📊 {label} ({c.mode})",
-                "color": 0xEF4444 if c.kill_switch_active else (0x10B981 if snap.total_return_pct >= 0 else 0xF59E0B),
-                "fields": [
-                    {
-                        "name": "Market Shields & Regime",
-                        "value": (
-                            f"**VIX Regime:** `{vix.regime}` ({vix.summary})\n"
-                            f"**Macro Shield:** `{macro.status}` ({macro.summary})\n"
-                            f"**Model Drift Guard:** `{drift.status}` ({drift.summary})"
-                        ),
-                        "inline": False,
-                    },
-                    {
-                        "name": "Stock/ETF Paper Portfolio",
-                        "value": (
-                            f"**Equity:** `${snap.total_equity:,.2f}` · **Cash:** `${snap.cash:,.2f}` · "
-                            f"**Return:** `{snap.total_return_pct:+.2f}%` · **Drawdown:** `{snap.drawdown_pct:.2f}%`"
-                        ),
-                        "inline": False,
-                    },
-                    {
-                        "name": "Options & Futures Paper Book",
-                        "value": (
-                            f"**Open Positions:** `{len(deriv_open)}` · **Capital Reserved:** `${deriv_inv:,.2f}` · "
-                            f"**Est. Live P&L:** `${deriv_pnl:+,.2f}`"
-                        ),
-                        "inline": False,
-                    },
-                    {
-                        "name": "Live Prediction Ledger Scorecard",
-                        "value": f"**Total Logged:** `{sc['total']}` · **Graded:** `{sc['graded']}` · **Direction Hit Rate:** `{hit_txt}`",
-                        "inline": False,
-                    },
-                ],
+                "title": f"📊 {label} ({c.account_mode} · {c.mode})",
+                "color": eq_color,
+                "fields": fields,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }
         ],
     }
-    plain = f"{label} ({c.mode}): Stock Equity ${snap.total_equity:,.2f} ({snap.total_return_pct:+.2f}%), Deriv P&L ${deriv_pnl:+,.2f}, VIX={vix.regime}"
+    plain = f"{label} ({c.account_mode}/{c.mode}): VIX={vix.regime}, SPY=${spy_live:,.2f}"
     return send_alert_message(plain, discord_payload=payload)
 
 
@@ -518,6 +610,28 @@ def run_autopilot_cycle(
         return res
 
     # 6. Run GPU TimesFM Signal Scan with Shield-Adjusted Risk Guardrails
+    # Use real Alpaca Paper/Live equity & open positions when connected, else Local SQLite Paper
+    scan_equity = snap.total_equity
+    scan_positions = snap.positions
+    scan_daily_pnl = snap.daily_pnl_pct
+    if c.account_mode.upper() == "LIVE" or c.use_alpaca_paper:
+        try:
+            a_info = get_alpaca_account_info(c.account_mode.upper())
+            if float(a_info["equity"]) > 0:
+                scan_equity = float(a_info["equity"])
+                scan_daily_pnl = float(a_info["day_pnl_pct"])
+                scan_positions = {
+                    str(p["symbol"]).upper(): {
+                        "shares": float(p.get("qty") or 0.0),
+                        "avg_cost": float(p.get("avg_entry_price") or 0.0),
+                        "live_price": float(p.get("current_price") or 0.0),
+                        "market_value": float(p.get("market_value") or 0.0),
+                    }
+                    for p in a_info.get("positions", [])
+                }
+        except Exception:
+            pass
+
     eff_max_pos = max(4.0, round(c.max_position_pct * combined_mult, 1))
     eff_target_vol = max(5.0, round(c.target_annual_vol_pct * combined_mult, 1))
     guardrails = RiskGuardrails(
@@ -527,13 +641,13 @@ def run_autopilot_cycle(
         max_risk_per_trade_pct=c.max_risk_per_trade_pct,
         max_drawdown_pct=c.max_drawdown_limit_pct,
     )
-    universe = list(dict.fromkeys((c.universe or []) + list(pos_raw.keys())))
+    universe = list(dict.fromkeys((c.universe or []) + list(scan_positions.keys())))
     suggestions, _errs = generate_trade_suggestions(
         tickers=universe,
         forecaster=forecaster,
-        portfolio_equity=snap.total_equity,
-        current_positions=snap.positions,
-        current_daily_pnl_pct=snap.daily_pnl_pct,
+        portfolio_equity=scan_equity,
+        current_positions=scan_positions,
+        current_daily_pnl_pct=scan_daily_pnl,
         current_drawdown_pct=snap.drawdown_pct,
         horizon_days=c.horizon_days,
         guardrails=guardrails,
@@ -605,6 +719,8 @@ def run_autopilot_cycle(
             except Exception as exc:
                 st_db.log_event("ERROR", f"Auto-exec failed for {sig.ticker}: {exc}", severity="ERROR")
         else:
+            # A re-scan refreshes an already-pending proposal; only a genuinely new one is alert-worthy.
+            is_new_proposal = not st_db.has_pending_proposal(sig.ticker, sig.action)
             st_db.queue_proposal(
                 ticker=sig.ticker,
                 action=sig.action,
@@ -618,15 +734,21 @@ def run_autopilot_cycle(
                 rationale=sig.rationale,
             )
             res.proposals_queued += 1
+            if is_new_proposal:
+                res.new_proposals += 1
+                res.actions_taken.append(
+                    f"NEW PROPOSAL {sig.action} {sig.ticker} ${trade_dollars:,.0f} @ ${sig.current_price:,.2f} "
+                    f"(Score {sig.confluence_score:.0f}/100) — awaiting your approval"
+                )
 
     summary_line = (
         f"Cycle done ({c.mode} · Shield {combined_mult:.2f}x): "
         f"{res.trailing_stops_updated} trailing stops, {res.stock_exits_triggered + res.deriv_exits_triggered} exits, "
-        f"{res.proposals_queued} queued, {res.auto_trades_executed} auto-executed, {res.news_blocks} news blocks."
+        f"{res.proposals_queued} queued ({res.new_proposals} new), {res.auto_trades_executed} auto-executed, {res.news_blocks} news blocks."
     )
     st_db.log_event("CYCLE", summary_line, severity="INFO")
 
-    if c.send_discord_alerts and (res.auto_trades_executed or res.stock_exits_triggered or res.deriv_exits_triggered or res.proposals_queued):
+    if c.send_discord_alerts and (res.auto_trades_executed or res.stock_exits_triggered or res.deriv_exits_triggered or res.new_proposals):
         try:
             send_alert_message(
                 f"🤖 **Autopilot Update:** {summary_line}",
