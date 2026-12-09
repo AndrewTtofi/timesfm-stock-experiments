@@ -349,8 +349,11 @@ class AlpacaPaperBroker:
     """Optional Alpaca Paper Trading REST connector (strictly locked to paper-api.alpaca.markets)."""
 
     def __init__(self, api_key: str | None = None, secret_key: str | None = None) -> None:
-        self.api_key = (api_key or os.environ.get("ALPACA_API_KEY") or "").strip()
-        self.secret_key = (secret_key or os.environ.get("ALPACA_SECRET_KEY") or "").strip()
+        from src.trading.broker_bridge import load_broker_keys
+
+        keys = load_broker_keys()
+        self.api_key = (api_key or keys["alpaca_demo_api_key"] or os.environ.get("ALPACA_API_KEY") or "").strip()
+        self.secret_key = (secret_key or keys["alpaca_demo_secret_key"] or os.environ.get("ALPACA_SECRET_KEY") or "").strip()
 
     @property
     def is_configured(self) -> bool:
