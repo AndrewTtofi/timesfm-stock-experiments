@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 
 from src.config import ModelConfig
 from src.data.loader import fetch_live_ohlcv
+from src.evaluation.prediction_ledger import LivePredictionLedger
 from src.models.timesfm_2p5 import TimesFM2p5Forecaster
 from src.trading.alerts import (
     build_discord_suggestions_payload,
@@ -36,10 +37,15 @@ def run_cycle(
         except Exception as exc:
             print(f"  Warning: could not fetch price for {sym}: {exc}")
 
-    # 1. Check stop-loss / take-profit triggers on open paper positions
+    # 1. Check stop-loss / take-profit triggers on open paper positions & grade any due ledger forecasts
     stops_hit = broker.check_and_execute_stops(live_prices)
     for hit in stops_hit:
         print(f"  Triggered exit: {hit}")
+
+    ledger = LivePredictionLedger()
+    graded_now = ledger.grade_due_predictions()
+    if graded_now:
+        print(f"  Graded {graded_now} matured live prediction(s) in prediction_ledger.db")
 
     # 2. Take current portfolio snapshot
     snap = broker.get_snapshot(live_prices, record_history=True)
@@ -63,6 +69,21 @@ def run_cycle(
     )
     if errs:
         print("  Scan warnings:", "; ".join(errs))
+
+    # Log forward predictions into the irreversible prediction ledger
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    for s in suggestions:
+        pred_mid = s.current_price * (1.0 + s.projected_move_pct / 100.0)
+        ledger.log_prediction(
+            ticker=s.ticker,
+            origin_date=today_str,
+            horizon_days=horizon_days,
+            spot_price=s.current_price,
+            pred_mid=pred_mid,
+            pred_lo10=s.stop_loss_price,
+            pred_hi90=s.take_profit_price,
+            source="scheduler",
+        )
 
     # 4. Optional Auto-Paper execution (never touches real money!)
     executed_fills: list[dict[str, object]] = list(stops_hit)

@@ -40,6 +40,11 @@ from app.charts import (
     risk_reward_scatter_chart,
     scenario_fan_chart,
 )
+from app.benchmarks_ui import (
+    render_live_prediction_ledger_section,
+    render_portfolio_benchmark_section,
+    render_significance_section,
+)
 from app.derivatives_ui import render_futures_tab, render_options_tab
 from app.query_engine import answer_market_question
 from app.trade_desk_ui import render_trade_desk_tab
@@ -797,15 +802,29 @@ def render_deep_dive_tab(prepost: bool) -> None:
         help="Inspect any individual stock, ETF, or cryptocurrency in full detail: trend structure, TimesFM future price cone, volatility/dip history, and a historical dollar investment check.",
     )
 
-    c1, c2, c3, c4 = st.columns([1.2, 2.2, 1.1, 1.0])
+    full_dir = get_full_asset_directory()
+    all_syms = list(full_dir.keys())
+
+    c1, c2, c3, c4, c5 = st.columns([1.8, 1.0, 1.8, 1.0, 0.9])
     with c1:
-        ticker = st.text_input(
-            "Ticker Symbol",
-            value="SPY",
-            key="dd_ticker",
-            help="Enter any Yahoo Finance symbol — e.g., SPY, QQQ, AAPL, NVDA, MSFT, GLD, TLT, BTC-USD, or SAP.DE.",
-        ).strip().upper() or "SPY"
+        dd_selected = st.selectbox(
+            f"Select Asset ({len(all_syms)} in library)",
+            options=all_syms,
+            index=0,
+            format_func=lambda s: f"{s} — {full_dir[s]['name']} ({full_dir[s]['category']})",
+            key="dd_asset_select",
+            help="Choose from all 61+ built-in global stocks, ETFs, sectors, bonds, commodities, crypto, and any custom assets you saved.",
+        )
     with c2:
+        dd_custom = st.text_input(
+            "Or Custom Ticker",
+            value="",
+            placeholder="e.g. RACE",
+            key="dd_ticker",
+            help="Optional: type any other Yahoo Finance ticker symbol (overrides the dropdown).",
+        ).strip().upper()
+    ticker = dd_custom or dd_selected
+    with c3:
         preset_name = st.selectbox(
             "Forecast Horizon",
             list(HORIZON_PRESETS.keys()),
@@ -813,16 +832,16 @@ def render_deep_dive_tab(prepost: bool) -> None:
             key="dd_horizon",
             help="Choose how far into the future TimesFM should project prices and uncertainty bands.",
         )
-    with c3:
+    with c4:
         st.write("")
         st.write("")
         show_trends = st.checkbox(
-            "Show 50d & 200d Averages",
+            "50d & 200d Avg",
             value=True,
             key="dd_trends",
             help="Overlays the 50-day (medium-term) and 200-day (long-term) moving average lines. Price above both typically indicates a healthy uptrend.",
         )
-    with c4:
+    with c5:
         refresh_opt = st.selectbox(
             "Auto-Refresh",
             ["Off", "30s", "60s", "300s"],
@@ -1483,6 +1502,12 @@ def render_track_record_tab() -> None:
                 hide_index=True,
                 column_config=column_help_config(list(overall_df.columns)),
             )
+
+        render_significance_section(preds, section_title)
+
+    get_fm = lambda: get_cached_timesfm(max_context=512, max_horizon=128, infer_is_positive=False)
+    render_portfolio_benchmark_section(get_fm, section_title)
+    render_live_prediction_ledger_section(get_fm, section_title)
 
     with st.expander("Run a New Walk-Forward Historical Backtest on Custom Tickers"):
         base_cfg: AppConfig = load_config(DEFAULT_CONFIG_PATH)
