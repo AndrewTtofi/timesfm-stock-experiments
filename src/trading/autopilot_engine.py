@@ -688,10 +688,14 @@ def run_autopilot_cycle(
             and not c.kill_switch_active
         )
         if allow_auto_exec:
+            # Anti-churn filter: skip tiny <1.5% / <$250 nibbles on stocks we already own
+            min_rebal_dollars = max(250.0, scan_equity * 0.015)
+            if sig.action in ("ADD", "TRIM") and trade_dollars < min_rebal_dollars:
+                continue
             total_friction = c.fee_bps + c.slippage_bps
             try:
                 if c.use_alpaca_paper:
-                    submit_alpaca_order(
+                    ord_res = submit_alpaca_order(
                         ticker=sig.ticker,
                         side=side_word,
                         notional_dollars=trade_dollars,
@@ -700,6 +704,7 @@ def run_autopilot_cycle(
                         stop_loss=sig.stop_loss_price if side_word == "BUY" else None,
                         take_profit=sig.take_profit_price if side_word == "BUY" else None,
                     )
+                    st_db.record_broker_execution("DEMO", sig.ticker, side_word, trade_dollars, str(ord_res.get("id") or ""))
                 else:
                     bk.execute_order(
                         ticker=sig.ticker,
@@ -712,6 +717,21 @@ def run_autopilot_cycle(
                         source="autopilot_full_auto",
                         rationale=f"Full-Auto ({vix_rep.regime} {combined_mult:.2f}x): {sig.rationale}",
                     )
+                    st_db.record_broker_execution("DEMO", sig.ticker, side_word, trade_dollars, "local_sqlite")
+                if side_word == "BUY":
+                    try:
+                        led.log_prediction(
+                            ticker=sig.ticker,
+                            origin_date=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                            horizon_days=c.horizon_days,
+                            spot_price=sig.current_price,
+                            pred_mid=sig.current_price * (1.0 + sig.projected_move_pct / 100.0),
+                            pred_lo10=sig.stop_loss_price,
+                            pred_hi90=sig.take_profit_price,
+                            source="autopilot_full_auto",
+                        )
+                    except Exception:
+                        pass
                 res.auto_trades_executed += 1
                 msg = f"FULL-AUTO {side_word} {sig.ticker} ${trade_dollars:,.0f} @ ${sig.current_price:,.2f} (Score {sig.confluence_score:.0f}/100)"
                 res.actions_taken.append(msg)

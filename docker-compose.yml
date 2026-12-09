@@ -33,6 +33,7 @@ services:
         PYTORCH_INDEX_URL: ${PYTORCH_INDEX_URL:-https://download.pytorch.org/whl/cu128}
     image: timesfm-stock-experiments:latest
     container_name: timesfm-stock-ui
+    restart: unless-stopped
     working_dir: /workspace
     shm_size: "4gb"
     ports:
