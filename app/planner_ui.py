@@ -1520,13 +1520,20 @@ def render_investment_planner_tab(
         help="Choose Stocks & ETFs, Defined-Risk Options, or Margin-Safe Futures. Enter your budget, risk comfort, and timeline — TimesFM 2.5 scans live markets on your GPU and generates 3 complete plans you can adopt, track, log, and share in 1 click.",
     )
 
+    mode_opts = ["Stocks & ETFs (3 Plans)", "Options (3 Defined-Risk Plans)", "Futures (3 Margin-Safe Plans)"]
+    saved_mode = load_persisted_state().get("planner_mode")
+    default_mode_idx = mode_opts.index(saved_mode) if saved_mode in mode_opts else 0
+
     planner_mode = st.radio(
         "Choose Asset Class to Plan",
-        ["Stocks & ETFs (3 Plans)", "Options (3 Defined-Risk Plans)", "Futures (3 Margin-Safe Plans)"],
+        mode_opts,
+        index=default_mode_idx,
         horizontal=True,
         key="planner_asset_class_mode",
         help="Switch between long-term/swing Stock & ETF portfolios, OptionsANIMAL-aligned defined-risk Options spreads, and CME Micro/E-mini Futures (with automatic ETF Proxy protection for smaller budgets).",
     )
+    if planner_mode != saved_mode:
+        save_persisted_values({"planner_mode": planner_mode})
     st.divider()
 
     if planner_mode == "Stocks & ETFs (3 Plans)":

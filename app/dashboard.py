@@ -1665,75 +1665,103 @@ def render_track_record_tab() -> None:
                 primary_model.on_batch_progress = None
 
 
+NAV_TABS: list[str] = [
+    "Investment Planner",
+    "My Experiments",
+    "Autopilot",
+    "Ask & Query",
+    "Market Overview",
+    "Stock / ETF Deep Dive",
+    "Scenario Studio",
+    "Trade Desk & Paper",
+    "Options Lab",
+    "Futures Desk",
+    "Model Track Record",
+]
+
+
 def main() -> None:
     prepost = render_header()
-    tab_planner, tab_experiments, tab_autopilot, tab_ask, tab_overview, tab_deep, tab_scenarios, tab_desk, tab_options, tab_futures, tab_track = st.tabs(
-        [
-            "Investment Planner",
-            "My Experiments",
-            "Autopilot",
-            "Ask & Query",
-            "Market Overview",
-            "Stock / ETF Deep Dive",
-            "Scenario Studio",
-            "Trade Desk & Paper",
-            "Options Lab",
-            "Futures Desk",
-            "Model Track Record",
-        ]
+
+    # Resolve active tab from URL query param (?tab=...) -> persisted disk state -> default
+    saved_ui = load_persisted_state()
+    qp_tab = st.query_params.get("tab")
+    if isinstance(qp_tab, list):
+        qp_tab = qp_tab[0] if qp_tab else None
+    default_tab = (
+        qp_tab
+        if qp_tab in NAV_TABS
+        else (saved_ui.get("active_tab") if saved_ui.get("active_tab") in NAV_TABS else NAV_TABS[0])
     )
+    if "active_nav_tab" not in st.session_state or st.session_state["active_nav_tab"] not in NAV_TABS:
+        st.session_state["active_nav_tab"] = default_tab
+
+    picked = st.segmented_control(
+        "Navigation",
+        options=NAV_TABS,
+        default=st.session_state["active_nav_tab"],
+        label_visibility="collapsed",
+        key="nav_segmented_ctrl",
+    )
+    active_tab = picked if picked in NAV_TABS else st.session_state["active_nav_tab"]
+    if active_tab != st.session_state["active_nav_tab"] or st.query_params.get("tab") != active_tab:
+        st.session_state["active_nav_tab"] = active_tab
+        st.query_params["tab"] = active_tab
+        save_persisted_values({"active_tab": active_tab})
+
+    st.divider()
     get_fm = lambda: get_cached_timesfm(max_context=512, max_horizon=128, infer_is_positive=False)
 
-    with tab_planner:
+    if active_tab == "Investment Planner":
         render_investment_planner_tab(
             get_forecaster_fn=get_fm,
             section_title_fn=section_title,
             info_icon_fn=info_icon_html,
             column_help_fn=column_help_config,
         )
-    with tab_experiments:
+    elif active_tab == "My Experiments":
         render_experiments_tab(
             section_title_fn=section_title,
             info_icon_fn=info_icon_html,
             column_help_fn=column_help_config,
         )
-    with tab_autopilot:
+    elif active_tab == "Autopilot":
         render_autopilot_tab(
             get_forecaster_fn=get_fm,
             section_title_fn=section_title,
             info_icon_fn=info_icon_html,
             column_help_fn=column_help_config,
         )
-    with tab_ask:
+    elif active_tab == "Ask & Query":
         render_ask_and_query_tab(prepost)
-    with tab_overview:
+    elif active_tab == "Market Overview":
         render_market_overview_tab(prepost)
-    with tab_deep:
+    elif active_tab == "Stock / ETF Deep Dive":
         render_deep_dive_tab(prepost)
-    with tab_scenarios:
+    elif active_tab == "Scenario Studio":
         render_scenario_studio_tab()
-    with tab_desk:
+    elif active_tab == "Trade Desk & Paper":
         render_trade_desk_tab(
             get_forecaster_fn=get_fm,
             section_title_fn=section_title,
             info_icon_fn=info_icon_html,
             column_help_fn=column_help_config,
         )
-    with tab_options:
+    elif active_tab == "Options Lab":
         render_options_tab(
             get_forecaster_fn=get_fm,
             section_title_fn=section_title,
             info_icon_fn=info_icon_html,
             asset_ref_html_fn=render_asset_reference_html,
         )
-    with tab_futures:
+    elif active_tab == "Futures Desk":
         render_futures_tab(
             get_forecaster_fn=get_fm,
             section_title_fn=section_title,
             info_icon_fn=info_icon_html,
             column_help_fn=column_help_config,
         )
-    with tab_track:
+    elif active_tab == "Model Track Record":
         render_track_record_tab()
 
 
