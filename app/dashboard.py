@@ -46,6 +46,7 @@ from app.benchmarks_ui import (
     render_significance_section,
 )
 from app.derivatives_ui import render_futures_tab, render_options_tab
+from app.planner_ui import render_investment_planner_tab
 from app.query_engine import answer_market_question
 from app.trade_desk_ui import render_trade_desk_tab
 from src.backtest.vol_targeted import run_vol_targeted_backtest
@@ -1573,8 +1574,9 @@ def render_track_record_tab() -> None:
 
 def main() -> None:
     prepost = render_header()
-    tab_ask, tab_overview, tab_deep, tab_scenarios, tab_desk, tab_options, tab_futures, tab_track = st.tabs(
+    tab_planner, tab_ask, tab_overview, tab_deep, tab_scenarios, tab_desk, tab_options, tab_futures, tab_track = st.tabs(
         [
+            "Investment Planner",
             "Ask & Query",
             "Market Overview",
             "Stock / ETF Deep Dive",
@@ -1587,6 +1589,13 @@ def main() -> None:
     )
     get_fm = lambda: get_cached_timesfm(max_context=512, max_horizon=128, infer_is_positive=False)
 
+    with tab_planner:
+        render_investment_planner_tab(
+            get_forecaster_fn=get_fm,
+            section_title_fn=section_title,
+            info_icon_fn=info_icon_html,
+            column_help_fn=column_help_config,
+        )
     with tab_ask:
         render_ask_and_query_tab(prepost)
     with tab_overview:
