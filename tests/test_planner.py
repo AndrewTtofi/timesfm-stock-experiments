@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from src.trading.planner import PlannerInputs, _build_holdings, _candidate_buckets
+from src.trading.session_store import delete_persisted_keys, load_persisted_state, save_persisted_values
 
 
 def test_planner_candidate_buckets_respect_toggles() -> None:
@@ -27,3 +30,17 @@ def test_build_holdings_allocates_exact_budget() -> None:
     spy_h = next(h for h in holdings if h.ticker == "SPY")
     assert spy_h.dollars == 500.0
     assert spy_h.shares == 1.0
+
+
+def test_session_store_persists_across_reloads(tmp_path: Path) -> None:
+    store_file = tmp_path / "ui_state.pkl"
+    save_persisted_values({"pl_plans": ["planA", "planB"], "saved_scenarios": ["sc1"]}, path=store_file)
+    loaded = load_persisted_state(path=store_file)
+    assert loaded["pl_plans"] == ["planA", "planB"]
+    assert loaded["saved_scenarios"] == ["sc1"]
+    assert "_last_saved_utc" in loaded
+
+    delete_persisted_keys(["pl_plans"], path=store_file)
+    after_del = load_persisted_state(path=store_file)
+    assert "pl_plans" not in after_del
+    assert after_del["saved_scenarios"] == ["sc1"]

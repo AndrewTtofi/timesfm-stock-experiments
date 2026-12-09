@@ -46,8 +46,15 @@ from app.benchmarks_ui import (
     render_significance_section,
 )
 from app.derivatives_ui import render_futures_tab, render_options_tab
+from app.experiments_ui import render_experiments_tab
 from app.planner_ui import render_investment_planner_tab
 from app.query_engine import answer_market_question
+from src.trading.experiments_log import ExperimentsLog
+from src.trading.session_store import (
+    delete_persisted_keys,
+    load_persisted_state,
+    save_persisted_values,
+)
 from app.trade_desk_ui import render_trade_desk_tab
 from src.backtest.vol_targeted import run_vol_targeted_backtest
 from src.backtest.walk_forward import run_walk_forward
@@ -472,6 +479,17 @@ def render_ask_and_query_tab(prepost: bool) -> None:
         with st.spinner("Analyzing live market data & running TimesFM 2.5 on GPU..."):
             forecaster = get_cached_timesfm(max_context=512, max_horizon=128, infer_is_positive=False)
             ans = answer_market_question(query_to_run, forecaster, prepost=prepost)
+
+        if ask_clicked:
+            ExperimentsLog().log_experiment(
+                exp_type="Market Q&A",
+                title=query_to_run[:90],
+                tickers=ans.recommended_tickers or [],
+                headline=ans.headline,
+                key_metric="Direct TimesFM Answer",
+                inputs={"question": query_to_run, "prepost": prepost},
+                details={"headline": ans.headline, "answer": ans.direct_answer, "bullets": ans.bullet_points},
+            )
 
         def _md_bold(s: str) -> str:
             parts = s.split("**")
@@ -1033,8 +1051,11 @@ def render_scenario_studio_tab() -> None:
         help="Build custom multi-asset portfolios, apply bull/bear/crash stress assumptions, simulate 1,500 correlated TimesFM-calibrated future paths, and save multiple scenarios to compare side by side.",
     )
 
+    saved_disk = load_persisted_state()
     if "saved_scenarios" not in st.session_state:
-        st.session_state["saved_scenarios"] = []
+        st.session_state["saved_scenarios"] = saved_disk.get("saved_scenarios", [])
+    if "last_scenario_result" not in st.session_state and "last_scenario_result" in saved_disk:
+        st.session_state["last_scenario_result"] = saved_disk["last_scenario_result"]
     if "sc_portfolio_preset" not in st.session_state:
         st.session_state["sc_portfolio_preset"] = {"SPY": 60, "QQQ": 20, "GLD": 20}
     if "sc_stress_params" not in st.session_state:
@@ -1252,6 +1273,7 @@ def render_scenario_studio_tab() -> None:
     if b3.button("Clear Saved", use_container_width=True, help="Remove all saved scenarios from the comparison board."):
         st.session_state["saved_scenarios"] = []
         st.session_state.pop("last_scenario_result", None)
+        delete_persisted_keys(["saved_scenarios", "last_scenario_result"])
         st.rerun()
 
     if run_sc or save_sc:
@@ -1278,6 +1300,40 @@ def render_scenario_studio_tab() -> None:
                 existing = [s for s in st.session_state["saved_scenarios"] if s.name != res.name]
                 existing.append(res)
                 st.session_state["saved_scenarios"] = existing
+                save_persisted_values({"saved_scenarios": existing, "last_scenario_result": res})
+            else:
+                save_persisted_values({"last_scenario_result": res})
+
+            ExperimentsLog().log_experiment(
+                exp_type="Scenario Studio",
+                title=res.name,
+                budget=res.starting_capital,
+                horizon=f"{res.horizon_days} trading days",
+                tickers=list(res.weights.keys()),
+                headline=(
+                    f"Median ${res.expected_final:,.0f} (80% range ${res.downside_10_final:,.0f}–${res.upside_90_final:,.0f}), "
+                    f"Prob. Profit {res.prob_profit:.0f}%, 1-in-10 Dip {res.worst_10_drawdown_pct:.1f}%"
+                ),
+                key_metric=f"Median ${res.expected_final:,.0f} · Prob {res.prob_profit:.0f}%",
+                inputs={
+                    "starting_capital": res.starting_capital,
+                    "monthly_dca": float(monthly_dca),
+                    "horizon_days": res.horizon_days,
+                    "weights": {k: f"{v*100:.1f}%" for k, v in res.weights.items()},
+                    "drift_shift_pct": annual_drift_shift,
+                    "vol_multiplier": vol_mult,
+                    "immediate_shock_pct": immediate_shock,
+                    "stop_loss_pct": stop_loss_val,
+                },
+                details={
+                    "total_contributed": round(res.total_contributed, 2),
+                    "expected_final": round(res.expected_final, 2),
+                    "downside_10_final": round(res.downside_10_final, 2),
+                    "upside_90_final": round(res.upside_90_final, 2),
+                    "prob_profit_pct": round(res.prob_profit, 1),
+                    "worst_10_drawdown_pct": round(res.worst_10_drawdown_pct, 1),
+                },
+            )
 
     if "last_scenario_result" in st.session_state:
         res: PortfolioScenarioResult = st.session_state["last_scenario_result"]
@@ -1574,9 +1630,10 @@ def render_track_record_tab() -> None:
 
 def main() -> None:
     prepost = render_header()
-    tab_planner, tab_ask, tab_overview, tab_deep, tab_scenarios, tab_desk, tab_options, tab_futures, tab_track = st.tabs(
+    tab_planner, tab_experiments, tab_ask, tab_overview, tab_deep, tab_scenarios, tab_desk, tab_options, tab_futures, tab_track = st.tabs(
         [
             "Investment Planner",
+            "My Experiments",
             "Ask & Query",
             "Market Overview",
             "Stock / ETF Deep Dive",
@@ -1592,6 +1649,12 @@ def main() -> None:
     with tab_planner:
         render_investment_planner_tab(
             get_forecaster_fn=get_fm,
+            section_title_fn=section_title,
+            info_icon_fn=info_icon_html,
+            column_help_fn=column_help_config,
+        )
+    with tab_experiments:
+        render_experiments_tab(
             section_title_fn=section_title,
             info_icon_fn=info_icon_html,
             column_help_fn=column_help_config,

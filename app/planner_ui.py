@@ -14,6 +14,7 @@ from src.evaluation.prediction_ledger import LivePredictionLedger
 from src.models.timesfm_2p5 import TimesFM2p5Forecaster
 from src.trading.alerts import send_alert_message
 from src.trading.derivatives_paper import DerivativesPaperJournal
+from src.trading.experiments_log import ExperimentsLog
 from src.trading.derivatives_planner import (
     FUTURES_TIMELINE_MAP,
     OPTIONS_TIMELINE_MAP,
@@ -31,6 +32,34 @@ from src.trading.planner import (
     RecommendedPlan,
     generate_three_recommended_plans,
 )
+from src.trading.session_store import (
+    delete_persisted_keys,
+    load_persisted_state,
+    save_persisted_values,
+)
+
+
+def _hydrate_planner_session() -> None:
+    """Restore persisted plans & scenarios into Streamlit session_state after a browser refresh."""
+    if st.session_state.get("_planner_hydrated"):
+        return
+    saved = load_persisted_state()
+    for key in (
+        "pl_plans",
+        "pl_last_inputs",
+        "pl_updated_at",
+        "opt_pl_plans",
+        "opt_pl_last_inputs",
+        "opt_pl_updated_at",
+        "fut_pl_plans",
+        "fut_pl_last_inputs",
+        "fut_pl_updated_at",
+        "saved_scenarios",
+        "last_scenario_result",
+    ):
+        if key in saved and key not in st.session_state:
+            st.session_state[key] = saved[key]
+    st.session_state["_planner_hydrated"] = True
 
 
 # =============================================================================
@@ -411,8 +440,50 @@ def _render_stocks_planner(
         with st.spinner("Analyzing live markets with TimesFM 2.5 on GPU & building your 3 tailored plans..."):
             try:
                 plans = generate_three_recommended_plans(inputs, forecaster)
+                ts_now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
                 st.session_state["pl_plans"] = plans
                 st.session_state["pl_last_inputs"] = inputs
+                st.session_state["pl_updated_at"] = ts_now
+                save_persisted_values(
+                    {"pl_plans": plans, "pl_last_inputs": inputs, "pl_updated_at": ts_now}
+                )
+                best = next((p for p in plans if p.is_best_match), plans[1] if len(plans) > 1 else plans[0])
+                sc = best.scenario
+                ExperimentsLog().log_experiment(
+                    exp_type="Stock/ETF Plan",
+                    title=f"Stock/ETF 3-Plan (${inputs.amount:,.0f} · {inputs.risk_appetite})",
+                    budget=inputs.amount,
+                    risk_profile=inputs.risk_appetite,
+                    horizon=str(TIMELINE_MAP[inputs.timeline_key]["label"]),
+                    tickers=[h.ticker for h in best.holdings],
+                    headline=f"Best Match: {best.title} — Expected ${sc.expected_final:,.0f} (80% range ${sc.downside_10_final:,.0f}–${sc.upside_90_final:,.0f}, {sc.prob_profit:.0f}% prob.)",
+                    key_metric=f"Expected ${sc.expected_final:,.0f} · Prob {sc.prob_profit:.0f}%",
+                    inputs={
+                        "amount": inputs.amount,
+                        "monthly_contribution": inputs.monthly_contribution,
+                        "risk_appetite": inputs.risk_appetite,
+                        "timeline": inputs.timeline_key,
+                        "goal": inputs.goal,
+                        "etfs_only": inputs.etfs_only,
+                        "include_defensive": inputs.include_defensive,
+                        "include_crypto": inputs.include_crypto,
+                    },
+                    details=[
+                        {
+                            "plan": p.title,
+                            "best_match": p.is_best_match,
+                            "expected_final": round(p.scenario.expected_final, 2),
+                            "downside_10": round(p.scenario.downside_10_final, 2),
+                            "upside_90": round(p.scenario.upside_90_final, 2),
+                            "prob_profit": round(p.scenario.prob_profit, 1),
+                            "holdings": [
+                                {"ticker": h.ticker, "weight_pct": h.weight_pct, "dollars": h.dollars, "role": h.role}
+                                for h in p.holdings
+                            ],
+                        }
+                        for p in plans
+                    ],
+                )
             except Exception as exc:
                 st.error(f"Could not generate plans: {exc}")
                 return
@@ -427,10 +498,20 @@ def _render_stocks_planner(
         return
 
     st.divider()
-    section_title_fn(
-        f"2. Your 3 Tailored Stock/ETF Plans (${last_inputs.amount:,.0f} · {TIMELINE_MAP[last_inputs.timeline_key]['label']})",
-        "Every plan is constructed dynamically from live market trends and TimesFM 2.5 calibrated forecasts. The highlighted card best matches your stated risk appetite & goal.",
-    )
+    hdr_l, hdr_r = st.columns([4.2, 1.0])
+    with hdr_l:
+        ts_lbl = st.session_state.get("pl_updated_at", "")
+        ts_suffix = f" · Saved {ts_lbl}" if ts_lbl else ""
+        section_title_fn(
+            f"2. Your 3 Tailored Stock/ETF Plans (${last_inputs.amount:,.0f} · {TIMELINE_MAP[last_inputs.timeline_key]['label']}{ts_suffix})",
+            "Every plan is auto-saved to disk so refreshing your browser never loses your results. The highlighted card best matches your stated risk appetite & goal.",
+        )
+    with hdr_r:
+        if st.button("Clear Saved Plans", key="pl_clear_stocks", use_container_width=True):
+            for k in ("pl_plans", "pl_last_inputs", "pl_updated_at"):
+                st.session_state.pop(k, None)
+            delete_persisted_keys(["pl_plans", "pl_last_inputs", "pl_updated_at"])
+            st.rerun()
 
     card_cols = st.columns(3)
     for idx, plan in enumerate(plans):
@@ -531,9 +612,11 @@ def _render_stocks_planner(
         key="pl_send_sc",
         help="Saves all 3 generated plans into Scenario Studio so you can apply custom crash or bull stress tests to them.",
     ):
-        st.session_state["saved_scenarios"] = [p.scenario for p in plans]
+        sc_list = [p.scenario for p in plans]
+        st.session_state["saved_scenarios"] = sc_list
         st.session_state["last_scenario_result"] = chosen.scenario
-        st.success("All 3 plans loaded into **Scenario Studio**! Switch to that tab to run custom stress shocks.")
+        save_persisted_values({"saved_scenarios": sc_list, "last_scenario_result": chosen.scenario})
+        st.success("All 3 plans loaded & saved into **Scenario Studio**! Switch to that tab to run custom stress shocks.")
 
     if a3.button(
         "Log Plan to Prediction Ledger",
@@ -721,8 +804,56 @@ def _render_options_planner(
         with st.spinner("Scanning live options chains + running TimesFM 2.5 on GPU to build 3 defined-risk plans..."):
             try:
                 opt_plans = generate_three_options_plans(o_inputs, forecaster)
+                ts_now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
                 st.session_state["opt_pl_plans"] = opt_plans
                 st.session_state["opt_pl_last_inputs"] = o_inputs
+                st.session_state["opt_pl_updated_at"] = ts_now
+                save_persisted_values(
+                    {"opt_pl_plans": opt_plans, "opt_pl_last_inputs": o_inputs, "opt_pl_updated_at": ts_now}
+                )
+                best_o = next((p for p in opt_plans if p.is_best_match), opt_plans[1] if len(opt_plans) > 1 else opt_plans[0])
+                mp_lbl = "Unlimited" if best_o.total_max_profit is None else f"${best_o.total_max_profit:,.0f}"
+                ExperimentsLog().log_experiment(
+                    exp_type="Options Plan",
+                    title=f"Options 3-Plan (${o_inputs.budget:,.0f} · {o_inputs.risk_appetite})",
+                    budget=o_inputs.budget,
+                    risk_profile=o_inputs.risk_appetite,
+                    horizon=str(OPTIONS_TIMELINE_MAP[o_inputs.timeline_key]["label"]),
+                    tickers=[t.ticker for p in opt_plans for t in p.trades],
+                    headline=f"Best Match: {best_o.title} — Deployed ${best_o.capital_deployed:,.0f}, Max Gain {mp_lbl}, Max Loss -${best_o.total_max_loss:,.0f} ({best_o.avg_prob_profit:.0f}% prob.)",
+                    key_metric=f"Max Gain {mp_lbl} / Loss -${best_o.total_max_loss:,.0f}",
+                    inputs={
+                        "budget": o_inputs.budget,
+                        "risk_appetite": o_inputs.risk_appetite,
+                        "timeline": o_inputs.timeline_key,
+                        "market_bias": o_inputs.market_bias,
+                        "etfs_only": o_inputs.etfs_only,
+                        "avoid_earnings": o_inputs.avoid_earnings,
+                    },
+                    details=[
+                        {
+                            "plan": p.title,
+                            "best_match": p.is_best_match,
+                            "capital_deployed": p.capital_deployed,
+                            "cash_reserve": p.cash_reserve,
+                            "max_profit": p.total_max_profit,
+                            "max_loss": p.total_max_loss,
+                            "prob_profit": p.avg_prob_profit,
+                            "trades": [
+                                {
+                                    "ticker": t.ticker,
+                                    "strategy": t.strategy,
+                                    "expiration": t.expiration,
+                                    "contracts": t.contracts,
+                                    "legs": t.legs_summary,
+                                    "capital": t.capital_required,
+                                }
+                                for t in p.trades
+                            ],
+                        }
+                        for p in opt_plans
+                    ],
+                )
             except Exception as exc:
                 st.error(f"Could not generate options plans: {exc}")
                 return
@@ -736,10 +867,20 @@ def _render_options_planner(
         return
 
     st.divider()
-    section_title_fn(
-        f"2. Your 3 Tailored Options Plans (${opt_plans[0].budget:,.0f})",
-        "Every trade uses real strikes from Yahoo Finance chains and strict defined risk (zero naked shorts). Free Yahoo options quotes are ~15 min delayed and blank overnight.",
-    )
+    oh_l, oh_r = st.columns([4.2, 1.0])
+    with oh_l:
+        ts_lbl = st.session_state.get("opt_pl_updated_at", "")
+        ts_suffix = f" · Saved {ts_lbl}" if ts_lbl else ""
+        section_title_fn(
+            f"2. Your 3 Tailored Options Plans (${opt_plans[0].budget:,.0f}{ts_suffix})",
+            "Auto-saved to disk so refreshing your browser never loses these plans. Every trade uses real strikes from Yahoo Finance chains and strict defined risk (zero naked shorts).",
+        )
+    with oh_r:
+        if st.button("Clear Saved Plans", key="opt_pl_clear", use_container_width=True):
+            for k in ("opt_pl_plans", "opt_pl_last_inputs", "opt_pl_updated_at"):
+                st.session_state.pop(k, None)
+            delete_persisted_keys(["opt_pl_plans", "opt_pl_last_inputs", "opt_pl_updated_at"])
+            st.rerun()
 
     cols = st.columns(3)
     for idx, plan in enumerate(opt_plans):
@@ -983,8 +1124,57 @@ def _render_futures_planner(
         with st.spinner("Scanning global futures with TimesFM 2.5 on GPU & sizing margin-safe plans..."):
             try:
                 fut_plans = generate_three_futures_plans(f_inputs, forecaster)
+                ts_now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
                 st.session_state["fut_pl_plans"] = fut_plans
                 st.session_state["fut_pl_last_inputs"] = f_inputs
+                st.session_state["fut_pl_updated_at"] = ts_now
+                save_persisted_values(
+                    {"fut_pl_plans": fut_plans, "fut_pl_last_inputs": f_inputs, "fut_pl_updated_at": ts_now}
+                )
+                best_f = next((p for p in fut_plans if p.is_best_match), fut_plans[1] if len(fut_plans) > 1 else fut_plans[0])
+                ExperimentsLog().log_experiment(
+                    exp_type="Futures Plan",
+                    title=f"Futures 3-Plan (${f_inputs.budget:,.0f} · {f_inputs.risk_appetite})",
+                    budget=f_inputs.budget,
+                    risk_profile=f_inputs.risk_appetite,
+                    horizon=str(FUTURES_TIMELINE_MAP[f_inputs.timeline_key]["label"]),
+                    tickers=[pos.trade_symbol for p in fut_plans for pos in p.positions],
+                    headline=f"Best Match: {best_f.title} — Margin ${best_f.total_margin_used:,.0f}, Leverage {best_f.effective_leverage:.2f}x, Stop Risk -${best_f.total_risk_to_stops:,.0f} / Target +${best_f.total_target_gain:,.0f}",
+                    key_metric=f"Target +${best_f.total_target_gain:,.0f} / Stop -${best_f.total_risk_to_stops:,.0f}",
+                    inputs={
+                        "budget": f_inputs.budget,
+                        "risk_appetite": f_inputs.risk_appetite,
+                        "timeline": f_inputs.timeline_key,
+                        "allow_short": f_inputs.allow_short,
+                        "include_commodities": f_inputs.include_commodities,
+                        "include_crypto_futures": f_inputs.include_crypto_futures,
+                    },
+                    details=[
+                        {
+                            "plan": p.title,
+                            "best_match": p.is_best_match,
+                            "uses_etf_proxy": p.uses_etf_proxy,
+                            "margin_used": p.total_margin_used,
+                            "free_cash_buffer": p.free_cash_buffer,
+                            "leverage": p.effective_leverage,
+                            "risk_to_stops": p.total_risk_to_stops,
+                            "target_gain": p.total_target_gain,
+                            "positions": [
+                                {
+                                    "symbol": pos.trade_symbol,
+                                    "mode": pos.mode,
+                                    "side": pos.side,
+                                    "qty": pos.contracts,
+                                    "margin": pos.margin_required,
+                                    "stop": pos.stop_price,
+                                    "target": pos.target_price,
+                                }
+                                for pos in p.positions
+                            ],
+                        }
+                        for p in fut_plans
+                    ],
+                )
             except Exception as exc:
                 st.error(f"Could not generate futures plans: {exc}")
                 return
@@ -1001,10 +1191,20 @@ def _render_futures_planner(
     if any(p.uses_etf_proxy for p in fut_plans):
         st.warning(fut_plans[0].margin_safety_note)
 
-    section_title_fn(
-        f"2. Your 3 Tailored Futures Plans (${fut_plans[0].budget:,.0f})",
-        "Every plan calculates real notional exposure, effective leverage, overnight initial margin, free cash cushion, and TimesFM bracket stop-losses.",
-    )
+    fh_l, fh_r = st.columns([4.2, 1.0])
+    with fh_l:
+        ts_lbl = st.session_state.get("fut_pl_updated_at", "")
+        ts_suffix = f" · Saved {ts_lbl}" if ts_lbl else ""
+        section_title_fn(
+            f"2. Your 3 Tailored Futures Plans (${fut_plans[0].budget:,.0f}{ts_suffix})",
+            "Auto-saved to disk so refreshing your browser never loses these plans. Every plan calculates real notional exposure, effective leverage, overnight initial margin, and bracket stops.",
+        )
+    with fh_r:
+        if st.button("Clear Saved Plans", key="fut_pl_clear", use_container_width=True):
+            for k in ("fut_pl_plans", "fut_pl_last_inputs", "fut_pl_updated_at"):
+                st.session_state.pop(k, None)
+            delete_persisted_keys(["fut_pl_plans", "fut_pl_last_inputs", "fut_pl_updated_at"])
+            st.rerun()
 
     cols = st.columns(3)
     for idx, plan in enumerate(fut_plans):
@@ -1178,6 +1378,7 @@ def render_investment_planner_tab(
     info_icon_fn: Callable[[str, bool], str],
     column_help_fn: Callable[[list[str]], dict[str, st.column_config.Column]],
 ) -> None:
+    _hydrate_planner_session()
     st.subheader(
         "Personal Investment & Trade Planner (3 Tailored Plans · Managed 100% Inside the App)",
         help="Choose Stocks & ETFs, Defined-Risk Options, or Margin-Safe Futures. Enter your budget, risk comfort, and timeline — TimesFM 2.5 scans live markets on your GPU and generates 3 complete plans you can adopt, track, log, and share in 1 click.",
