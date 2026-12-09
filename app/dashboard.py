@@ -40,6 +40,7 @@ from app.charts import (
     risk_reward_scatter_chart,
     scenario_fan_chart,
 )
+from app.derivatives_ui import render_futures_tab, render_options_tab
 from app.query_engine import answer_market_question
 from app.trade_desk_ui import render_trade_desk_tab
 from src.backtest.vol_targeted import run_vol_targeted_backtest
@@ -1547,16 +1548,20 @@ def render_track_record_tab() -> None:
 
 def main() -> None:
     prepost = render_header()
-    tab_ask, tab_overview, tab_deep, tab_scenarios, tab_desk, tab_track = st.tabs(
+    tab_ask, tab_overview, tab_deep, tab_scenarios, tab_desk, tab_options, tab_futures, tab_track = st.tabs(
         [
             "Ask & Query",
             "Market Overview",
             "Stock / ETF Deep Dive",
             "Scenario Studio",
-            "Trade Desk & Paper Portfolio",
+            "Trade Desk & Paper",
+            "Options Lab",
+            "Futures Desk",
             "Model Track Record",
         ]
     )
+    get_fm = lambda: get_cached_timesfm(max_context=512, max_horizon=128, infer_is_positive=False)
+
     with tab_ask:
         render_ask_and_query_tab(prepost)
     with tab_overview:
@@ -1567,7 +1572,21 @@ def main() -> None:
         render_scenario_studio_tab()
     with tab_desk:
         render_trade_desk_tab(
-            get_forecaster_fn=lambda: get_cached_timesfm(max_context=512, max_horizon=128, infer_is_positive=False),
+            get_forecaster_fn=get_fm,
+            section_title_fn=section_title,
+            info_icon_fn=info_icon_html,
+            column_help_fn=column_help_config,
+        )
+    with tab_options:
+        render_options_tab(
+            get_forecaster_fn=get_fm,
+            section_title_fn=section_title,
+            info_icon_fn=info_icon_html,
+            asset_ref_html_fn=render_asset_reference_html,
+        )
+    with tab_futures:
+        render_futures_tab(
+            get_forecaster_fn=get_fm,
             section_title_fn=section_title,
             info_icon_fn=info_icon_html,
             column_help_fn=column_help_config,
