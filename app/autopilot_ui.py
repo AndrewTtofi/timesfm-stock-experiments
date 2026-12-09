@@ -33,6 +33,7 @@ from src.trading.broker_bridge import (
     load_broker_keys,
     save_broker_keys,
 )
+from src.trading.challenge import compute_live_challenge_status
 from src.trading.market_shields import (
     evaluate_macro_calendar_shield,
     evaluate_model_drift_guard,
@@ -60,6 +61,17 @@ def render_autopilot_tab(
 
     cfg = load_autopilot_config()
     store = AutopilotStore()
+
+    # Compact Active Challenge Banner
+    ch = compute_live_challenge_status()
+    ch_cfg = ch.config
+    st.markdown(
+        '<div style="background:#0C1622; border:1px solid #1E3A5F; border-left:4px solid #10B981; border-radius:9px; padding:9px 14px; margin-bottom:12px; display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; font-size:0.86rem;">'
+        f'<span>🏆 <b>{html.escape(ch_cfg.name)}</b> · Day <b>{ch.day_number}/{ch_cfg.duration_days}</b> ({ch_cfg.start_date} → {ch_cfg.end_date})</span>'
+        f'<span>Initial: <b>${ch_cfg.initial_capital:,.0f}</b> → Now: <b>${ch.current_equity:,.2f}</b> (<b>{ch.return_pct:+.2f}%</b>) · Invested: <b>${ch.invested_value:,.0f}</b> · vs {html.escape(ch_cfg.benchmark_ticker)}: <b>{ch.alpha_vs_benchmark_pct:+.2f}%</b></span>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
 
     # --- Emergency Kill-Switch Banner if Tripped ---
     if cfg.kill_switch_active:

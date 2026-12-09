@@ -23,6 +23,7 @@ from src.trading.broker_bridge import (
     load_broker_keys,
     submit_alpaca_order,
 )
+from src.trading.challenge import compute_live_challenge_status
 from src.trading.derivatives_paper import DerivativesPaperJournal
 from src.trading.live_tracker import mark_derivatives_position_live
 from src.trading.market_shields import (
@@ -413,7 +414,20 @@ def send_daily_discord_briefing(
     sc = led.get_scorecard()
     hit_txt = f"{sc['hit_rate_pct']:.1f}%" if sc.get("hit_rate_pct") is not None else "Pending"
 
+    ch = compute_live_challenge_status()
+    ch_cfg = ch.config
     fields: list[dict[str, object]] = [
+        {
+            "name": f"🏆 Active Challenge: {ch_cfg.name}",
+            "value": (
+                f"**Timeline:** Day `{ch.day_number}` of `{ch_cfg.duration_days}` (`{ch.days_remaining}d left` · `{ch_cfg.start_date}` → `{ch_cfg.end_date}`)\n"
+                f"**Initial Capital:** `${ch_cfg.initial_capital:,.2f}` → **Current Value:** `${ch.current_equity:,.2f}` (`{ch.pnl_dollars:+,.2f}` / `{ch.return_pct:+.2f}%`)\n"
+                f"**Currently Invested:** `${ch.invested_value:,.2f}` · **Safe Cash:** `${ch.current_cash:,.2f}`\n"
+                f"**vs. {ch_cfg.benchmark_ticker} Benchmark:** `${ch_cfg.benchmark_start_price:,.2f}` → `${ch.benchmark_live_price:,.2f}` (`{ch.benchmark_return_pct:+.2f}%`) · **Alpha:** `{ch.alpha_vs_benchmark_pct:+.2f}%`\n"
+                f"**Verdict:** {ch.verdict_plain}"
+            ),
+            "inline": False,
+        },
         {
             "name": "🛡️ Today's Plain-English Safety Checks",
             "value": (

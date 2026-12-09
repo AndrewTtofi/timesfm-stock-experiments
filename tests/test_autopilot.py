@@ -52,6 +52,29 @@ def test_autopilot_config_and_proposal_queue(tmp_path: Path) -> None:
     assert store.list_proposals("PENDING").empty
 
 
+def test_requeued_proposal_is_not_reported_as_new(tmp_path: Path) -> None:
+    """Re-scans refresh a pending proposal; only the first queue (or one after a decision) is new."""
+    store = AutopilotStore(db_path=tmp_path / "ap.db")
+    args = ("AAPL", "BUY", 200.0, 200.0, 190.0, 220.0, 75.0, "CLEAR", "eli5", "test")
+
+    assert store.has_pending_proposal("aapl", "buy") is False
+    store.queue_proposal(*args)
+    assert store.has_pending_proposal("AAPL", "BUY") is True
+
+    # A re-scan supersedes the old row but the idea was already pending -> not new
+    store.queue_proposal(*args)
+    assert store.has_pending_proposal("AAPL", "BUY") is True
+    assert len(store.list_proposals("PENDING")) == 1
+
+    # Different action on same ticker is a separate idea
+    assert store.has_pending_proposal("AAPL", "SELL") is False
+
+    # Once decided, a fresh signal counts as new again
+    pid = int(store.list_proposals("PENDING").iloc[0]["id"])
+    store.mark_proposal(pid, "REJECTED")
+    assert store.has_pending_proposal("AAPL", "BUY") is False
+
+
 def test_macro_calendar_shield_detects_fomc_and_clear_days() -> None:
     fomc_rep = evaluate_macro_calendar_shield(ref_date=date(2026, 12, 9))
     assert fomc_rep.status == "HIGH_IMPACT"
@@ -226,3 +249,28 @@ def test_broker_keys_keep_demo_and_live_strictly_separated(tmp_path: Path) -> No
     assert demo_h["APCA-API-KEY-ID"] == "PK_DEMO"
     assert live_url == ALPACA_LIVE_URL
     assert live_h["APCA-API-KEY-ID"] == "AK_LIVE"
+
+
+def test_challenge_tracker_computes_days_return_and_alpha() -> None:
+    from src.trading.challenge import ChallengeConfig, compute_live_challenge_status
+
+    cfg = ChallengeConfig(
+        start_date="2026-12-09",
+        duration_days=30,
+        end_date="2027-01-08",
+        initial_capital=100_000.0,
+        benchmark_ticker="SPY",
+        benchmark_start_price=700.0,
+    )
+    st = compute_live_challenge_status(
+        cfg=cfg,
+        today_override=date(2026, 12, 19),
+        equity_override=(104_000.0, 70_000.0),
+        benchmark_price_override=714.0,
+    )
+    assert st.day_number == 11
+    assert st.days_remaining == 20
+    assert abs(st.return_pct - 4.0) < 1e-6
+    assert abs(st.benchmark_return_pct - 2.0) < 1e-6
+    assert abs(st.alpha_vs_benchmark_pct - 2.0) < 1e-6
+    assert "BEATING" in st.verdict_plain

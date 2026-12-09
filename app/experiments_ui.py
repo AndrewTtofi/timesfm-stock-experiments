@@ -22,6 +22,11 @@ from src.trading.paper_broker import LocalPaperBroker
 from src.trading.plain_english import explain_position_eli5
 from src.trading.stop_simulator import replay_missed_stops_and_targets
 from src.trading.autopilot_state import load_autopilot_config
+from src.trading.challenge import (
+    compute_live_challenge_status,
+    load_challenge_config,
+    start_new_challenge,
+)
 
 OUTPUTS_ROOT = Path("outputs")
 
@@ -517,8 +522,54 @@ def render_experiments_tab(
 ) -> None:
     st.subheader(
         "My Experiments & Live Paper Outcomes (Click Any Row for Right-Side Drawer or Modal)",
-        help="Unified command center showing EVERY adopted Paper Trade (Options, Futures, Stocks/ETFs) with live mark-to-market Invested → Current Value → P&L, plus EVERY generated plan, scenario, and market query you have ever run.",
+        help="Unified command center showing your active 30-Day Challenge Scoreboard, EVERY adopted Paper Trade with live Invested → Current Value → P&L, plus EVERY generated plan, scenario, and market query you have ever run.",
     )
+
+    # --- Active Live Challenge Scoreboard ---
+    ch = compute_live_challenge_status()
+    ch_cfg = ch.config
+    pnl_col = "#10B981" if ch.pnl_dollars >= 0 else "#EF4444"
+    alpha_col = "#10B981" if ch.alpha_vs_benchmark_pct >= 0 else "#F59E0B"
+    bar_w = max(3.0, min(ch.progress_pct, 100.0))
+    st.markdown(
+        '<div class="exec-card" style="border-left-color:#10B981; background:#0C1622; margin-bottom:14px;">'
+        '<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:6px;">'
+        f'<span style="font-size:1.05rem; font-weight:800; color:#F8FAFC;">🏆 {html.escape(ch_cfg.name)}</span>'
+        f'<span style="background:#10B981; color:#0B0F17; padding:2px 10px; border-radius:999px; font-size:0.76rem; font-weight:800;">'
+        f'DAY {ch.day_number} OF {ch_cfg.duration_days} · {ch.days_remaining} DAYS LEFT</span></div>'
+        f'<div style="font-size:0.82rem; color:#94A3B8; margin-bottom:8px;">Timeline: <b>{html.escape(ch_cfg.start_date)}</b> → <b>{html.escape(ch_cfg.end_date)}</b> · Account: <b>{html.escape(ch_cfg.account_source)}</b> · Goal: {html.escape(ch_cfg.goal_note)}</div>'
+        '<div style="background:#1E293B; border-radius:999px; height:8px; width:100%; overflow:hidden; margin-bottom:10px;">'
+        f'<div style="background:linear-gradient(90deg,#10B981,#38BDF8); height:100%; width:{bar_w:.1f}%;"></div></div>'
+        '<div style="display:grid; grid-template-columns: repeat(4, 1fr); gap:8px;">'
+        '<div style="background:#0B1220; border:1px solid #1E293B; border-radius:8px; padding:8px 10px;">'
+        '<div style="font-size:0.74rem; color:#94A3B8;">Initial Investment</div>'
+        f'<div style="font-size:1.05rem; font-weight:800; color:#F8FAFC;">${ch_cfg.initial_capital:,.2f}</div>'
+        f'<div style="font-size:0.74rem; color:#94A3B8;">Invested now: ${ch.invested_value:,.0f} · Cash: ${ch.current_cash:,.0f}</div></div>'
+        '<div style="background:#0B1220; border:1px solid #1E293B; border-radius:8px; padding:8px 10px;">'
+        '<div style="font-size:0.74rem; color:#94A3B8;">Current Challenge Value</div>'
+        f'<div style="font-size:1.05rem; font-weight:800; color:{pnl_col};">${ch.current_equity:,.2f}</div>'
+        f'<div style="font-size:0.74rem; color:{pnl_col};">{ch.pnl_dollars:+,.2f} ({ch.return_pct:+.2f}%)</div></div>'
+        '<div style="background:#0B1220; border:1px solid #1E293B; border-radius:8px; padding:8px 10px;">'
+        f'<div style="font-size:0.74rem; color:#94A3B8;">{html.escape(ch_cfg.benchmark_ticker)} Benchmark</div>'
+        f'<div style="font-size:1.05rem; font-weight:800; color:#38BDF8;">{ch.benchmark_return_pct:+.2f}%</div>'
+        f'<div style="font-size:0.74rem; color:#94A3B8;">${ch_cfg.benchmark_start_price:,.2f} → ${ch.benchmark_live_price:,.2f}</div></div>'
+        '<div style="background:#0B1220; border:1px solid #1E293B; border-radius:8px; padding:8px 10px;">'
+        f'<div style="font-size:0.74rem; color:#94A3B8;">AI vs. {html.escape(ch_cfg.benchmark_ticker)}</div>'
+        f'<div style="font-size:1.05rem; font-weight:800; color:{alpha_col};">{ch.alpha_vs_benchmark_pct:+.2f}%</div>'
+        f'<div style="font-size:0.74rem; color:#CBD5E1;">{html.escape(ch.verdict_plain)}</div></div>'
+        '</div></div>',
+        unsafe_allow_html=True,
+    )
+    with st.expander("Start a New Challenge or Customize Initial Capital & Timeline", expanded=False):
+        nc1, nc2, nc3, nc4 = st.columns([1.8, 1.0, 1.0, 1.0])
+        c_name = nc1.text_input("Challenge Name", value=ch_cfg.name, key="ch_name_in")
+        c_days = nc2.number_input("Timeline (Days)", min_value=5, max_value=365, value=int(ch_cfg.duration_days), step=5, key="ch_days_in")
+        c_cap = nc3.number_input("Starting Capital ($)", min_value=100.0, max_value=10_000_000.0, value=float(ch_cfg.initial_capital), step=1000.0, key="ch_cap_in")
+        c_src = nc4.selectbox("Account Tracked", ["ALPACA_DEMO", "LOCAL_PAPER", "ALPACA_LIVE"], index=["ALPACA_DEMO", "LOCAL_PAPER", "ALPACA_LIVE"].index(ch_cfg.account_source if ch_cfg.account_source in ("ALPACA_DEMO", "LOCAL_PAPER", "ALPACA_LIVE") else "ALPACA_DEMO"), key="ch_src_in")
+        if st.button("Save / Start New Challenge Today", type="primary", key="ch_save_btn"):
+            start_new_challenge(name=c_name, duration_days=int(c_days), initial_capital=float(c_cap), account_source=c_src)
+            st.success(f"Started **{c_name}** (${c_cap:,.0f} · {int(c_days)} days)!")
+            st.rerun()
 
     exp_log = ExperimentsLog()
     all_exps_df = exp_log.list_experiments()
