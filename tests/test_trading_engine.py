@@ -7,7 +7,9 @@ import pandas as pd
 
 from src.backtest.vol_targeted import run_vol_targeted_backtest
 from src.config import StrategyConfig
+from src.trading.alerts import build_discord_suggestions_payload
 from src.trading.paper_broker import LocalPaperBroker
+from src.trading.signals import TradeSuggestion
 
 
 def test_local_paper_broker_lifecycle_and_stops(tmp_path: Path) -> None:
@@ -78,3 +80,43 @@ def test_vol_targeted_backtest_is_causal_and_bounded() -> None:
     assert (res.daily["position"] <= 1.0 + 1e-9).all()
     assert res.metrics["max_drawdown"] <= 0.0
     assert np.isfinite(res.metrics["ann_sharpe"])
+
+
+def test_discord_rich_embed_payload_structure() -> None:
+    sample = TradeSuggestion(
+        ticker="SPY",
+        name="SPDR S&P 500 ETF",
+        action="BUY",
+        current_price=724.36,
+        current_weight_pct=0.0,
+        target_weight_pct=14.0,
+        suggested_dollars=1400.0,
+        suggested_shares=1.9327,
+        estimated_fee=0.70,
+        stop_loss_price=698.99,
+        take_profit_price=767.28,
+        confluence_score=72.0,
+        trend="Mild Uptrend",
+        predicted_vol_pct=13.5,
+        projected_move_pct=0.85,
+        reward_risk_ratio=1.25,
+        earnings_warning="None",
+        guardrail_status="PASS",
+        can_execute=True,
+        rationale="Score 72/100.",
+        what_it_is="Tracks the 500 largest US public companies.",
+        yahoo_url="https://finance.yahoo.com/quote/SPY/",
+    )
+    payload = build_discord_suggestions_payload(
+        suggestions=[sample],
+        equity=10_000.0,
+        cash=10_000.0,
+        drawdown_pct=0.0,
+        mode_label="Paper Advisory",
+    )
+    assert payload["username"] == "TimesFM Trade Desk"
+    assert len(payload["embeds"]) == 1
+    embed = payload["embeds"][0]
+    assert embed["color"] == 0x10B981
+    assert len(embed["fields"]) == 2
+    assert "finance.yahoo.com/quote/SPY/" in embed["fields"][1]["value"]

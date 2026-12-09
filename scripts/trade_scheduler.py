@@ -8,7 +8,11 @@ from datetime import datetime, timezone
 from src.config import ModelConfig
 from src.data.loader import fetch_live_ohlcv
 from src.models.timesfm_2p5 import TimesFM2p5Forecaster
-from src.trading.alerts import format_suggestions_message, send_alert_message
+from src.trading.alerts import (
+    build_discord_suggestions_payload,
+    format_suggestions_message,
+    send_alert_message,
+)
 from src.trading.paper_broker import LocalPaperBroker
 from src.trading.signals import RiskGuardrails, generate_trade_suggestions
 
@@ -61,6 +65,7 @@ def run_cycle(
         print("  Scan warnings:", "; ".join(errs))
 
     # 4. Optional Auto-Paper execution (never touches real money!)
+    executed_fills: list[dict[str, object]] = list(stops_hit)
     if auto_execute_paper:
         for s in suggestions:
             if not s.can_execute or s.action == "HOLD":
@@ -78,17 +83,26 @@ def run_cycle(
                     source="auto_paper",
                     rationale=s.rationale,
                 )
+                executed_fills.append(fill)
                 print(f"  AUTO-PAPER FILLED: {fill}")
             except Exception as exc:
                 print(f"  Auto-paper skipped {s.ticker}: {exc}")
         snap = broker.get_snapshot(live_prices, record_history=True)
 
-    # 5. Send optional webhook/Telegram alert
+    # 5. Send optional rich Discord embed / Slack / Telegram alert
     mode_lbl = "Auto-Paper" if auto_execute_paper else "Advisory Only"
     msg = format_suggestions_message(suggestions, snap.total_equity, snap.drawdown_pct, mode_label=mode_lbl)
+    discord_payload = build_discord_suggestions_payload(
+        suggestions=suggestions,
+        equity=snap.total_equity,
+        cash=snap.cash,
+        drawdown_pct=snap.drawdown_pct,
+        mode_label=mode_lbl,
+        fills=executed_fills or None,
+    )
     print(msg)
     try:
-        statuses = send_alert_message(msg)
+        statuses = send_alert_message(msg, discord_payload=discord_payload)
         print("  Alerts:", ", ".join(statuses))
     except Exception as exc:
         print(f"  Alert delivery warning: {exc}")

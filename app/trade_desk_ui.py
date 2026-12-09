@@ -16,7 +16,14 @@ from app.analytics import (
 from app.charts import BG_PAPER, BG_PLOT, GRID_COLOR, TEXT_PRIMARY
 from src.data.loader import fetch_live_ohlcv
 from src.models.timesfm_2p5 import TimesFM2p5Forecaster
-from src.trading.alerts import format_suggestions_message, send_alert_message
+from src.trading.alerts import (
+    build_discord_suggestions_payload,
+    format_suggestions_message,
+    load_alert_settings,
+    save_alert_settings,
+    send_alert_message,
+    send_discord_test_message,
+)
 from src.trading.paper_broker import AlpacaPaperBroker, LocalPaperBroker, PortfolioSnapshot
 from src.trading.signals import RiskGuardrails, TradeSuggestion, generate_trade_suggestions
 
@@ -388,15 +395,22 @@ def render_trade_desk_tab(
         st.rerun()
 
     if alert_col.button(
-        "Send Alert Summary",
+        "Post to Discord Now",
         disabled=len(suggestions) == 0,
         use_container_width=True,
-        help="Sends the current trade suggestions summary to your configured Discord/Slack webhook or Telegram bot in .env.",
+        help="Posts a rich color-coded Discord embed with all actionable recommendations, stop-losses, targets, and clickable Yahoo/Google/TradingView links to your saved Discord Webhook.",
     ):
         msg = format_suggestions_message(suggestions, snap.total_equity, snap.drawdown_pct, mode_label=snap.broker_name)
+        discord_payload = build_discord_suggestions_payload(
+            suggestions=suggestions,
+            equity=snap.total_equity,
+            cash=snap.cash,
+            drawdown_pct=snap.drawdown_pct,
+            mode_label=snap.broker_name,
+        )
         try:
-            statuses = send_alert_message(msg)
-            st.info(" · ".join(statuses))
+            statuses = send_alert_message(msg, discord_payload=discord_payload)
+            st.success(" · ".join(statuses))
         except Exception as exc:
             st.error(f"Alert delivery failed: {exc}")
 
@@ -558,17 +572,61 @@ def render_trade_desk_tab(
                     mime="text/csv",
                 )
 
-    with st.expander("How to Enable Background Scheduled Scans & Discord/Telegram Alerts"):
+    with st.expander("Discord & Telegram Alert Setup + Background Automation", expanded=False):
+        saved_alerts = load_alert_settings()
         st.markdown(
             """
-            1. Copy `.env.example` to `.env` and optionally add `ALERT_WEBHOOK_URL` (Discord/Slack) or `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID`.
-            2. Run a single scheduled scan cycle from your terminal:
-               ```bash
-               docker compose run --rm timesfm python scripts/trade_scheduler.py --once
-               ```
-            3. Or run continuous hourly advisory scans (or set `AUTO_EXECUTE_PAPER=true` in `.env` for automated paper trading):
-               ```bash
-               docker compose --profile automation up -d scheduler
-               ```
+            **How to get your Discord Webhook URL (takes 15 seconds):**
+            1. Open your Discord server and right-click the channel (e.g., `#market-alerts`) → **Edit Channel**.
+            2. Go to **Integrations** → **Webhooks** → **New Webhook** → **Copy Webhook URL**.
+            3. Paste it below and click **Save & Send Test Ping** (stored locally in gitignored `data/alert_settings.json` — never pushed to GitHub).
+            """
+        )
+        d1, d2, d3 = st.columns([3.0, 1.0, 1.0])
+        with d1:
+            hook_in = st.text_input(
+                "Discord Webhook URL",
+                value=saved_alerts["discord_webhook_url"],
+                type="password",
+                placeholder="https://discord.com/api/webhooks/...",
+                key="td_discord_hook",
+                help="Secret webhook URL for the Discord channel where TimesFM should post rich trade recommendation embeds.",
+            )
+        with d2:
+            st.write("")
+            st.write("")
+            if st.button("Save Webhook", use_container_width=True, help="Saves your Discord Webhook URL locally inside data/alert_settings.json so both the UI and scheduler can use it."):
+                save_alert_settings(
+                    discord_webhook_url=hook_in,
+                    telegram_bot_token=saved_alerts["telegram_bot_token"],
+                    telegram_chat_id=saved_alerts["telegram_chat_id"],
+                )
+                st.success("Discord Webhook saved locally!")
+        with d3:
+            st.write("")
+            st.write("")
+            if st.button("Save & Test Ping", type="primary", use_container_width=True, help="Saves your webhook URL and sends an instant test embed to your Discord channel."):
+                save_alert_settings(
+                    discord_webhook_url=hook_in,
+                    telegram_bot_token=saved_alerts["telegram_bot_token"],
+                    telegram_chat_id=saved_alerts["telegram_chat_id"],
+                )
+                try:
+                    status = send_discord_test_message(hook_in)
+                    st.success(status)
+                except Exception as exc:
+                    st.error(f"Discord test failed: {exc}")
+
+        st.markdown(
+            """
+            **Optional Scheduled Background Posting (Docker Compose):**
+            - Post one scheduled scan immediately:
+              ```bash
+              docker compose run --rm timesfm python scripts/trade_scheduler.py --once
+              ```
+            - Run automatic hourly recommendations in the background (posts straight to your saved Discord webhook):
+              ```bash
+              docker compose --profile automation up -d scheduler
+              ```
             """
         )
