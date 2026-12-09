@@ -39,6 +39,35 @@ from src.trading.session_store import (
 )
 
 
+def _is_plan_logged_in_ledger(tickers: list[str], horizon_days: int) -> tuple[bool, str]:
+    """Check if all tickers in this plan are already locked into SQLite LivePredictionLedger for today."""
+    clean = sorted({t.strip().upper() for t in tickers if t and t.strip()})
+    if not clean:
+        return False, ""
+    today_s = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    df = LivePredictionLedger().get_all(limit=500)
+    if df.empty:
+        return False, ""
+    sub = df[(df["origin_date"] == today_s) & (df["horizon_days"] == int(horizon_days))]
+    logged_set = set(sub["ticker"].astype(str).str.upper().tolist())
+    if all(t in logged_set for t in clean):
+        target_d = str(sub.iloc[0]["target_date"]) if not sub.empty else ""
+        return True, target_d
+    return False, ""
+
+
+def _is_deriv_plan_adopted(asset_type: str, plan_title: str, tickers: list[str]) -> bool:
+    """Check if this exact Options/Futures plan is already open in DerivativesPaperJournal."""
+    df = DerivativesPaperJournal().list_positions(asset_type=asset_type, status="OPEN")
+    if df.empty:
+        return False
+    sub = df[df["plan_title"] == plan_title]
+    if sub.empty:
+        return False
+    open_syms = set(sub["ticker"].astype(str).str.upper().tolist())
+    return all(t.strip().upper() in open_syms for t in tickers if t and t.strip())
+
+
 def _hydrate_planner_session() -> None:
     """Restore persisted plans & scenarios into Streamlit session_state after a browser refresh."""
     if st.session_state.get("_planner_hydrated"):
@@ -625,11 +654,19 @@ def _render_stocks_planner(
         save_persisted_values({"saved_scenarios": sc_list, "last_scenario_result": chosen.scenario})
         st.success("All 3 plans loaded & saved into **Scenario Studio**! Switch to that tab to run custom stress shocks.")
 
+    stock_logged, stock_target_d = _is_plan_logged_in_ledger(
+        [h.ticker for h in chosen.holdings], chosen.scenario.horizon_days
+    )
     if a3.button(
-        "Log Plan to Prediction Ledger",
+        f"✓ Logged to Ledger ({len(chosen.holdings)})" if stock_logged else "Log Plan to Prediction Ledger",
         use_container_width=True,
-        key="pl_log_ledger",
-        help="Locks today's TimesFM forecasts for every asset in this plan into your SQLite Prediction Ledger.",
+        disabled=stock_logged,
+        key=f"pl_log_ledger_{chosen.plan_id}",
+        help=(
+            f"Already locked into your SQLite Prediction Ledger — will auto-grade on {stock_target_d} under Model Track Record."
+            if stock_logged
+            else "Locks today's TimesFM price forecast (median + 80% range) for every asset in this plan into SQLite so Model Track Record can grade real accuracy when your timeline ends."
+        ),
     ):
         ledger = LivePredictionLedger()
         today_s = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -645,7 +682,11 @@ def _render_stocks_planner(
                 pred_hi90=h.target_price,
                 source=f"planner_{chosen.plan_id}",
             )
-        st.success(f"Logged {len(chosen.holdings)} assets from **{chosen.title}** to your **Live Prediction Ledger**.")
+        st.rerun()
+    if stock_logged:
+        st.caption(
+            f"✓ **{chosen.title}** forecasts are locked in your **Live Prediction Ledger** (auto-grades on **{stock_target_d}** in **Model Track Record**)."
+        )
 
     if a4.button(
         "Post Plan to Discord",
@@ -941,13 +982,22 @@ def _render_options_planner(
     )
     chosen = next(p for p in opt_plans if p.title == pick_title)
 
+    opt_adopted = _is_deriv_plan_adopted("Options", chosen.title, [t.ticker for t in chosen.trades])
+    opt_h_days = max(int(round(chosen.trades[0].dte_calendar * 252 / 365)), 5) if chosen.trades else 20
+    opt_logged, opt_target_d = _is_plan_logged_in_ledger([t.ticker for t in chosen.trades], opt_h_days)
+
     b1, b2, b3 = st.columns(3)
     if b1.button(
-        f"Adopt in Options Paper Book (${chosen.capital_deployed:,.0f})",
-        type="primary",
+        f"✓ Adopted in Options Paper Book" if opt_adopted else f"Adopt in Options Paper Book (${chosen.capital_deployed:,.0f})",
+        type="secondary" if opt_adopted else "primary",
         use_container_width=True,
-        key="opt_pl_adopt",
-        help="Records every leg of this Options plan into your built-in SQLite Options Paper Book so you can track, manage, and close positions in-app.",
+        disabled=opt_adopted,
+        key=f"opt_pl_adopt_{chosen.plan_id}",
+        help=(
+            "Already open in your Options Paper Book (track live P&L in My Experiments or below)."
+            if opt_adopted
+            else "Records every leg of this Options plan into your built-in SQLite Options Paper Book so you can track live P&L in My Experiments."
+        ),
     ):
         journal = DerivativesPaperJournal()
         for t in chosen.trades:
@@ -968,13 +1018,18 @@ def _render_options_planner(
                 target_level=t.tfm_hi90_price if t.direction == "Bullish" else t.tfm_lo10_price,
                 management_rule=t.management_rule,
             )
-        st.success(f"Adopted **{chosen.title}** ({len(chosen.trades)} trade(s)) into your In-App Options Paper Book below!")
+        st.rerun()
 
     if b2.button(
-        "Log Underlyings to Prediction Ledger",
+        f"✓ Logged to Prediction Ledger ({len(chosen.trades)})" if opt_logged else "Log Underlyings to Prediction Ledger",
         use_container_width=True,
-        key="opt_pl_ledger",
-        help="Logs the TimesFM price cone for each underlying in this options plan into your Live Prediction Ledger.",
+        disabled=opt_logged,
+        key=f"opt_pl_ledger_{chosen.plan_id}",
+        help=(
+            f"Already locked into your SQLite Prediction Ledger — will auto-grade on {opt_target_d} under Model Track Record."
+            if opt_logged
+            else "Locks today's TimesFM price forecast (median + 80% cone) for each underlying stock/ETF into SQLite so Model Track Record grades whether TimesFM was right at expiration."
+        ),
     ):
         ledger = LivePredictionLedger()
         today_s = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -989,7 +1044,7 @@ def _render_options_planner(
                 pred_hi90=t.tfm_hi90_price,
                 source=f"options_planner_{chosen.plan_id}",
             )
-        st.success(f"Logged {len(chosen.trades)} underlying forecast(s) to your **Live Prediction Ledger**.")
+        st.rerun()
 
     if b3.button(
         "Post Options Plan to Discord",
@@ -1004,6 +1059,11 @@ def _render_options_planner(
             st.info(" · ".join(statuses))
         except Exception as exc:
             st.error(f"Discord post failed: {exc}")
+
+    if opt_logged:
+        st.caption(
+            f"✓ Underlying forecasts for **{chosen.title}** are locked in your **Live Prediction Ledger** (auto-grades on **{opt_target_d}** in **Model Track Record**)."
+        )
 
     st.markdown(f"**Execution & OptionsANIMAL Management Rules for {chosen.title}:**")
     st.markdown(f"- **Entry:** {chosen.entry_advice}")
@@ -1266,13 +1326,23 @@ def _render_futures_planner(
 
     st.info(chosen.margin_safety_note)
 
+    last_fi: FuturesPlannerInputs = st.session_state.get("fut_pl_last_inputs", f_inputs)
+    fut_h_days = int(FUTURES_TIMELINE_MAP[last_fi.timeline_key]["days"])
+    fut_adopted = _is_deriv_plan_adopted("Futures", chosen.title, [p.trade_symbol for p in chosen.positions])
+    fut_logged, fut_target_d = _is_plan_logged_in_ledger([p.root_symbol for p in chosen.positions], fut_h_days)
+
     b1, b2, b3 = st.columns(3)
     if b1.button(
-        f"Adopt in Futures Paper Book (${chosen.total_margin_used:,.0f})",
-        type="primary",
+        "✓ Adopted in Futures Paper Book" if fut_adopted else f"Adopt in Futures Paper Book (${chosen.total_margin_used:,.0f})",
+        type="secondary" if fut_adopted else "primary",
         use_container_width=True,
-        key="fut_pl_adopt",
-        help="Saves every contract (or ETF proxy leg) in this Futures plan into your built-in SQLite Futures Paper Book for tracking and closing inside the app.",
+        disabled=fut_adopted,
+        key=f"fut_pl_adopt_{chosen.plan_id}",
+        help=(
+            "Already open in your Futures Paper Book (track live P&L in My Experiments or below)."
+            if fut_adopted
+            else "Saves every contract (or ETF proxy leg) in this Futures plan into your built-in SQLite Futures Paper Book for tracking live P&L."
+        ),
     ):
         journal = DerivativesPaperJournal()
         for p in chosen.positions:
@@ -1293,31 +1363,34 @@ def _render_futures_planner(
                 target_level=p.target_price,
                 management_rule=p.management_rule,
             )
-        st.success(f"Adopted **{chosen.title}** ({len(chosen.positions)} position(s)) into your In-App Futures Paper Book below!")
+        st.rerun()
 
     if b2.button(
-        "Log Futures to Prediction Ledger",
+        f"✓ Logged to Prediction Ledger ({len(chosen.positions)})" if fut_logged else "Log Futures to Prediction Ledger",
         use_container_width=True,
-        key="fut_pl_ledger",
-        help="Logs the TimesFM forecasts for these futures roots into your Live Prediction Ledger.",
+        disabled=fut_logged,
+        key=f"fut_pl_ledger_{chosen.plan_id}",
+        help=(
+            f"Already locked into your SQLite Prediction Ledger — will auto-grade on {fut_target_d} under Model Track Record."
+            if fut_logged
+            else "Locks today's TimesFM forecasts for these futures roots into SQLite so Model Track Record grades real accuracy at the end of your horizon."
+        ),
     ):
         ledger = LivePredictionLedger()
         today_s = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        last_fi: FuturesPlannerInputs = st.session_state.get("fut_pl_last_inputs", f_inputs)
-        h_days = int(FUTURES_TIMELINE_MAP[last_fi.timeline_key]["days"])
         for p in chosen.positions:
             pred_mid = p.entry_price * (1.0 + p.tfm_move_pct / 100.0)
             ledger.log_prediction(
                 ticker=p.root_symbol,
                 origin_date=today_s,
-                horizon_days=h_days,
+                horizon_days=fut_h_days,
                 spot_price=p.entry_price,
                 pred_mid=pred_mid,
                 pred_lo10=min(p.stop_price, p.target_price),
                 pred_hi90=max(p.stop_price, p.target_price),
                 source=f"futures_planner_{chosen.plan_id}",
             )
-        st.success(f"Logged {len(chosen.positions)} futures forecast(s) to your **Live Prediction Ledger**.")
+        st.rerun()
 
     if b3.button(
         "Post Futures Plan to Discord",
@@ -1332,6 +1405,11 @@ def _render_futures_planner(
             st.info(" · ".join(statuses))
         except Exception as exc:
             st.error(f"Discord post failed: {exc}")
+
+    if fut_logged:
+        st.caption(
+            f"✓ Futures forecasts for **{chosen.title}** are locked in your **Live Prediction Ledger** (auto-grades on **{fut_target_d}** in **Model Track Record**)."
+        )
 
     st.markdown(f"**Execution & Risk Management Rules for {chosen.title}:**")
     st.markdown(f"- **Entry:** {chosen.entry_advice}")
