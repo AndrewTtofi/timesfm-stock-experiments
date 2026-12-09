@@ -20,6 +20,8 @@ from src.trading.live_tracker import (
 )
 from src.trading.paper_broker import LocalPaperBroker
 from src.trading.plain_english import explain_position_eli5
+from src.trading.stop_simulator import replay_missed_stops_and_targets
+from src.trading.autopilot_state import load_autopilot_config
 
 OUTPUTS_ROOT = Path("outputs")
 
@@ -686,7 +688,7 @@ def render_experiments_tab(
         "Every adopted trade and every generated experiment appears here with exact Invested $, Live Current Value $, Live P&L $, Creation Date, and Age. Click any row on the left to inspect on the right or pop out into a full modal.",
     )
 
-    f1, f2, f3 = st.columns([1.4, 2.3, 1.1])
+    f1, f2, f3, f4 = st.columns([1.3, 2.0, 1.0, 1.2])
     source_options = [
         "All",
         "Paper Trades Only",
@@ -710,6 +712,22 @@ def render_experiments_tab(
     f3.write("")
     if f3.button("Refresh Live Prices", type="primary", use_container_width=True, key="exp_refresh_live"):
         st.rerun()
+    f4.write("")
+    f4.write("")
+    if f4.button(
+        "Replay Offline Stops",
+        use_container_width=True,
+        key="exp_replay_stops",
+        help="Scans historical hourly/daily highs & lows since you opened each paper position to simulate any stop-losses, trailing stops, or profit targets that were touched while your PC or app was closed.",
+    ):
+        rep = replay_missed_stops_and_targets(load_autopilot_config())
+        if rep.events:
+            st.warning(" · ".join(rep.events))
+            st.rerun()
+        else:
+            st.success(
+                f"Checked {rep.stocks_checked} stock(s) & {rep.deriv_checked} options/futures trade(s) — no stops or targets were breached while offline."
+            )
 
     shown_items = []
     for it in unified_items:

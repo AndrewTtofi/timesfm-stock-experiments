@@ -34,6 +34,7 @@ from src.trading.market_shields import (
 )
 from src.trading.paper_broker import LocalPaperBroker
 from src.trading.signals import RiskGuardrails, generate_trade_suggestions
+from src.trading.stop_simulator import replay_missed_stops_and_targets
 
 
 @dataclass
@@ -444,6 +445,17 @@ def run_autopilot_cycle(
             st_db.log_event("LEDGER", msg, severity="INFO")
     except Exception:
         pass
+
+    # 2b. Offline Stop-Loss / Trailing-Stop / Target Bar-by-Bar Catch-Up (catches hits while PC was off!)
+    if c.account_mode.upper() == "DEMO":
+        try:
+            rep = replay_missed_stops_and_targets(c, broker=bk, journal=dj, store=st_db)
+            res.trailing_stops_updated += rep.trailing_stops_ratcheted
+            res.stock_exits_triggered += rep.stock_stops_filled + rep.stock_targets_filled
+            res.deriv_exits_triggered += rep.deriv_closed
+            res.actions_taken.extend(rep.events)
+        except Exception:
+            pass
 
     # 3. Monitor open Stock/ETF positions (Trailing Stops + Hard Stops + Circuit Breakers)
     pos_raw = bk.get_positions_raw()
