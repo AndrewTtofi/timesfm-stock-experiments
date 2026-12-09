@@ -40,6 +40,11 @@ services:
     environment:
       - HF_HOME=/root/.cache/huggingface
       - HF_TOKEN=${HF_TOKEN:-}
+      - ALPACA_API_KEY=${ALPACA_API_KEY:-}
+      - ALPACA_SECRET_KEY=${ALPACA_SECRET_KEY:-}
+      - ALERT_WEBHOOK_URL=${ALERT_WEBHOOK_URL:-}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
       - MPLBACKEND=Agg
       - PYTHONPATH=/workspace
     volumes:
@@ -50,6 +55,34 @@ services:
       --server.address=0.0.0.0
       --server.port=8501
       --server.headless=true
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  scheduler:
+    image: timesfm-stock-experiments:latest
+    container_name: timesfm-trade-scheduler
+    profiles: ["automation"]
+    working_dir: /workspace
+    shm_size: "4gb"
+    environment:
+      - HF_HOME=/root/.cache/huggingface
+      - HF_TOKEN=${HF_TOKEN:-}
+      - ALERT_WEBHOOK_URL=${ALERT_WEBHOOK_URL:-}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+      - SCHEDULER_TICKERS=${SCHEDULER_TICKERS:-SPY QQQ AAPL MSFT NVDA GLD TLT}
+      - SCHEDULER_INTERVAL_MINUTES=${SCHEDULER_INTERVAL_MINUTES:-60}
+      - AUTO_EXECUTE_PAPER=${AUTO_EXECUTE_PAPER:-false}
+      - PYTHONPATH=/workspace
+    volumes:
+      - .:/workspace
+      - hf_cache:/root/.cache/huggingface
+    command: ["python", "scripts/trade_scheduler.py"]
     deploy:
       resources:
         reservations:

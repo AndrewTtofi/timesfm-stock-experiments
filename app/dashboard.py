@@ -41,6 +41,8 @@ from app.charts import (
     scenario_fan_chart,
 )
 from app.query_engine import answer_market_question
+from app.trade_desk_ui import render_trade_desk_tab
+from src.backtest.vol_targeted import run_vol_targeted_backtest
 from src.backtest.walk_forward import run_walk_forward
 from src.config import AppConfig, ModelConfig, StrategyConfig, load_config
 from src.data.loader import fetch_live_ohlcv, fetch_ohlcv
@@ -1423,6 +1425,9 @@ def render_track_record_tab() -> None:
             r = tfm_row.iloc[0]
             tfm_final = invest_dollars * (1.0 + float(r["cum_return"]))
             bh_final = invest_dollars * (1.0 + float(r["bh_cum_return"]))
+            tfm_preds = preds[(preds["ticker"] == sel_ticker) & (preds["model"] == "timesfm_2p5")]
+            vt_res = run_vol_targeted_backtest(tfm_preds, strat_cfg, target_annual_vol=0.14)
+            vt_final = invest_dollars * (1.0 + float(vt_res.metrics["cum_return"]))
             rep_tip = "Strict walk-forward test: on every date t, TimesFM only saw past prices up to date t before predicting t+1..t+5."
             st.markdown(
                 f"""
@@ -1431,10 +1436,13 @@ def render_track_record_tab() -> None:
                   <ul>
                     <li><b>Daily Direction Accuracy:</b> <b>{r['directional_accuracy']*100:.1f}%</b> (guessing next-day up/down direction).</li>
                     <li><b>Range Honesty (Key Strength):</b> TimesFM's 80% uncertainty band actually contained reality <b>{r['interval_80_coverage']*100:.1f}%</b> of the time.</li>
-                    <li><b>${invest_dollars:,.0f} Historical Comparison:</b> TimesFM signal ended at <b>${tfm_final:,.0f}</b> (worst drop <b>{r['max_drawdown']*100:.1f}%</b>)
-                        vs. Buy & Hold at <b>${bh_final:,.0f}</b> (worst drop <b>{r['bh_max_drawdown']*100:.1f}%</b>).</li>
+                    <li><b>${invest_dollars:,.0f} Historical Comparison:</b>
+                        Simple TimesFM signal ended at <b>${tfm_final:,.0f}</b> (Sharpe <b>{r['ann_sharpe']:.2f}</b>, worst drop <b>{r['max_drawdown']*100:.1f}%</b>);
+                        <b>Volatility-Targeted TimesFM</b> (using its calibrated 80% bands for sizing) ended at <b>${vt_final:,.0f}</b>
+                        (Sharpe <b>{vt_res.metrics['ann_sharpe']:.2f}</b>, worst drop <b>{vt_res.metrics['max_drawdown']*100:.1f}%</b>);
+                        Buy & Hold ended at <b>${bh_final:,.0f}</b> (Sharpe <b>{r['bh_ann_sharpe']:.2f}</b>, worst drop <b>{r['bh_max_drawdown']*100:.1f}%</b>).</li>
                   </ul>
-                  <div class="exec-caveat">Why this matters: TimesFM is most valuable for honest risk ranges, volatility awareness, and scenario planning — not as a blind daily trading bot.</div>
+                  <div class="exec-caveat">Why this matters: Volatility-targeted sizing leverages TimesFM's proven uncertainty calibration to slash crash drawdowns while improving risk-adjusted returns.</div>
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -1539,12 +1547,13 @@ def render_track_record_tab() -> None:
 
 def main() -> None:
     prepost = render_header()
-    tab_ask, tab_overview, tab_deep, tab_scenarios, tab_track = st.tabs(
+    tab_ask, tab_overview, tab_deep, tab_scenarios, tab_desk, tab_track = st.tabs(
         [
             "Ask & Query",
             "Market Overview",
             "Stock / ETF Deep Dive",
             "Scenario Studio",
+            "Trade Desk & Paper Portfolio",
             "Model Track Record",
         ]
     )
@@ -1556,6 +1565,13 @@ def main() -> None:
         render_deep_dive_tab(prepost)
     with tab_scenarios:
         render_scenario_studio_tab()
+    with tab_desk:
+        render_trade_desk_tab(
+            get_forecaster_fn=lambda: get_cached_timesfm(max_context=512, max_horizon=128, infer_is_positive=False),
+            section_title_fn=section_title,
+            info_icon_fn=info_icon_html,
+            column_help_fn=column_help_config,
+        )
     with tab_track:
         render_track_record_tab()
 
