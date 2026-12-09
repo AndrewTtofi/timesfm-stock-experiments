@@ -1,0 +1,398 @@
+from __future__ import annotations
+
+import html
+from typing import Callable
+
+import pandas as pd
+import streamlit as st
+
+from app.analytics import asset_links, get_full_asset_directory
+from src.models.timesfm_2p5 import TimesFM2p5Forecaster
+from src.trading.autopilot_engine import (
+    approve_proposal,
+    run_autopilot_cycle,
+    send_daily_discord_briefing,
+    trigger_master_kill_switch,
+)
+from src.trading.autopilot_state import (
+    AutopilotConfig,
+    AutopilotStore,
+    load_autopilot_config,
+    save_autopilot_config,
+)
+from src.trading.broker_bridge import (
+    get_broker_connectivity_status,
+    load_broker_keys,
+    save_broker_keys,
+)
+from src.trading.market_shields import (
+    evaluate_macro_calendar_shield,
+    evaluate_model_drift_guard,
+    evaluate_vix_regime,
+)
+
+
+def _badge(label: str, color: str) -> str:
+    return (
+        f'<span style="background:{color}; color:#0B0F17; padding:2px 10px; '
+        f'border-radius:999px; font-size:0.75rem; font-weight:800;">{html.escape(label)}</span>'
+    )
+
+
+def render_autopilot_tab(
+    get_forecaster_fn: Callable[[], TimesFM2p5Forecaster],
+    section_title_fn: Callable[[str, str], None],
+    info_icon_fn: Callable[[str, bool], str],
+    column_help_fn: Callable[[list[str]], dict[str, st.column_config.Column]],
+) -> None:
+    st.subheader(
+        "Autopilot Command Center (24/5 Autonomous Paper Engine & Safety Shields)",
+        help="Controls your hands-free autonomous trading engine, live VIX/Macro/News/Drift shields, Co-Pilot Approve/Reject queue, real-time broker/data connectors, and the Master Red Kill-Switch. Changes here take effect immediately for both the UI and the background Docker daemon.",
+    )
+
+    cfg = load_autopilot_config()
+    store = AutopilotStore()
+
+    # --- Emergency Kill-Switch Banner if Tripped ---
+    if cfg.kill_switch_active:
+        st.error(
+            f"🚨 **MASTER KILL-SWITCH ACTIVE** — All autonomous entries are frozen. Reason: *{cfg.kill_switch_reason or 'Manual freeze'}*"
+        )
+        if st.button("Reset Kill-Switch & Unlock Autopilot", key="ap_unlock_ks"):
+            cfg.kill_switch_active = False
+            cfg.kill_switch_reason = ""
+            save_autopilot_config(cfg)
+            store.log_event("KILL_SWITCH", "Kill-switch manually reset by user.", severity="INFO")
+            st.success("Kill-Switch unlocked! Choose CO-PILOT or FULL-AUTO PAPER below when ready.")
+            st.rerun()
+
+    # --- Section 1: Master Control Bar & Instant Run ---
+    section_title_fn(
+        "1. Autopilot Mode & Master Controls",
+        "PAUSED = monitors nothing automatically; CO-PILOT = scans markets, manages trailing stops & Options 50%/21-DTE exits, and queues new trades for your 1-click Approve/Reject; FULL-AUTO PAPER = executes new paper trades automatically inside your hard guardrails.",
+    )
+
+    mode_labels = {
+        "PAUSED": "PAUSED (Manual Only)",
+        "CO_PILOT": "CO-PILOT (Queue for 1-Click Approval · Recommended)",
+        "FULL_AUTO_PAPER": "FULL-AUTO PAPER (Hands-Free Inside Guardrails)",
+    }
+    rev_modes = {v: k for k, v in mode_labels.items()}
+
+    m1, m2, m3 = st.columns([2.2, 1.3, 1.3])
+    with m1:
+        picked_mode_lbl = st.radio(
+            "Autopilot Execution Mode",
+            list(mode_labels.values()),
+            index=list(mode_labels.keys()).index(cfg.mode if cfg.mode in mode_labels else "CO_PILOT"),
+            horizontal=True,
+            key="ap_mode_radio",
+        )
+        new_mode = rev_modes[picked_mode_lbl]
+        if new_mode != cfg.mode:
+            cfg.mode = new_mode
+            save_autopilot_config(cfg)
+            store.log_event("MODE", f"Autopilot mode switched to {new_mode}.", severity="INFO")
+            st.rerun()
+
+    with m2:
+        st.write("")
+        if st.button(
+            "Run Autopilot Cycle Now (GPU)",
+            type="primary",
+            use_container_width=True,
+            key="ap_run_now",
+            help="Immediately runs a full autonomous scan: updates trailing stops, checks Options 50%/21-DTE & Futures stops, grades Prediction Ledger, evaluates VIX/Macro/News/Drift shields, and queues/executes TimesFM signals.",
+        ):
+            with st.spinner("Running full Autopilot cycle on GPU (Shields → Stops → TimesFM Signals)..."):
+                res = run_autopilot_cycle(
+                    forecaster=get_forecaster_fn(),
+                    cfg=cfg,
+                    store=store,
+                    force_scan_even_if_paused=(cfg.mode == "PAUSED"),
+                )
+            st.session_state["ap_last_cycle"] = res
+            st.success(
+                f"Cycle finished ({res.mode} · Shield {res.combined_risk_multiplier:.2f}×): "
+                f"{res.trailing_stops_updated} trailing stops updated, "
+                f"{res.stock_exits_triggered + res.deriv_exits_triggered} auto-exits, "
+                f"{res.proposals_queued} proposals queued, {res.auto_trades_executed} auto-trades executed, "
+                f"{res.news_blocks} news blocks."
+            )
+
+    with m3:
+        st.write("")
+        if st.button(
+            "Send Briefing to Discord",
+            use_container_width=True,
+            key="ap_discord_brief",
+            help="Sends a rich Daily Briefing card (Market Shields, Stock/ETF Paper P&L, Options/Futures Book P&L, Prediction Ledger Scorecard) to your saved Discord webhook.",
+        ):
+            try:
+                statuses = send_daily_discord_briefing("On-Demand Autopilot Briefing", cfg=cfg)
+                st.info(" · ".join(statuses))
+            except Exception as exc:
+                st.error(f"Briefing failed: {exc}")
+
+    # --- Section 2: Live Intelligence Shields (VIX, Macro, Drift, Combined Multiplier) ---
+    st.divider()
+    section_title_fn(
+        "2. Live Market Intelligence Shields (Protecting Against Crashes, Fed Shocks & Model Drift)",
+        "Before taking any new trade, Autopilot automatically checks CBOE VIX stress, FOMC/CPI/NFP macro shock dates, breaking negative stock news, and TimesFM's own live accuracy ledger.",
+    )
+
+    last_res = st.session_state.get("ap_last_cycle")
+    if last_res is not None:
+        vix_rep = last_res.vix_report
+        macro_rep = last_res.macro_report
+        drift_rep = last_res.drift_report
+    else:
+        vix_rep = evaluate_vix_regime()
+        macro_rep = evaluate_macro_calendar_shield()
+        drift_rep = evaluate_model_drift_guard()
+
+    eff_mult = round(
+        min(
+            vix_rep.size_multiplier,
+            macro_rep.size_multiplier if cfg.enable_macro_shield else 1.0,
+            drift_rep.size_multiplier if cfg.enable_drift_guard else 1.0,
+        ),
+        2,
+    )
+
+    s1, s2, s3, s4 = st.columns(4)
+    vix_col = "#10B981" if vix_rep.regime in ("CALM_BULL", "NORMAL") else ("#F59E0B" if vix_rep.regime == "ELEVATED_STRESS" else "#EF4444")
+    mac_col = "#10B981" if macro_rep.status == "CLEAR" else ("#F59E0B" if macro_rep.status == "CAUTION" else "#EF4444")
+    drf_col = "#10B981" if drift_rep.status in ("HEALTHY", "WARMING_UP") else "#EF4444"
+    mul_col = "#10B981" if eff_mult >= 0.99 else ("#F59E0B" if eff_mult >= 0.60 else "#EF4444")
+
+    with s1:
+        st.markdown(
+            f"""<div class="exec-card" style="border-left-color:{vix_col}; min-height:155px;">
+              <div style="margin-bottom:6px;">{_badge(vix_rep.regime, vix_col)}</div>
+              <b>VIX & Yield Regime</b>
+              <p style="font-size:0.83rem; color:#CBD5E1; margin-top:6px;">{html.escape(vix_rep.summary)}</p>
+              <div style="font-size:0.78rem; color:#94A3B8;">10Y Yield: {f'{vix_rep.tnx_yield_pct:.2f}%' if vix_rep.tnx_yield_pct else 'N/A'}</div>
+            </div>""",
+            unsafe_allow_html=True,
+        )
+    with s2:
+        st.markdown(
+            f"""<div class="exec-card" style="border-left-color:{mac_col}; min-height:155px;">
+              <div style="margin-bottom:6px;">{_badge(macro_rep.status, mac_col)}</div>
+              <b>Macro Event Shield</b>
+              <p style="font-size:0.83rem; color:#CBD5E1; margin-top:6px;">{html.escape(macro_rep.summary)}</p>
+            </div>""",
+            unsafe_allow_html=True,
+        )
+    with s3:
+        st.markdown(
+            f"""<div class="exec-card" style="border-left-color:{drf_col}; min-height:155px;">
+              <div style="margin-bottom:6px;">{_badge(drift_rep.status, drf_col)}</div>
+              <b>Model Drift Guard</b>
+              <p style="font-size:0.83rem; color:#CBD5E1; margin-top:6px;">{html.escape(drift_rep.summary)}</p>
+            </div>""",
+            unsafe_allow_html=True,
+        )
+    with s4:
+        st.markdown(
+            f"""<div class="exec-card" style="border-left-color:{mul_col}; min-height:155px;">
+              <div style="margin-bottom:6px;">{_badge(f'{eff_mult:.2f}× SIZE', mul_col)}</div>
+              <b>Active Risk Throttle</b>
+              <p style="font-size:0.83rem; color:#CBD5E1; margin-top:6px;">All new AI entries are automatically scaled by <b>{eff_mult:.2f}×</b> based on live volatility, macro shocks, and model health.</p>
+            </div>""",
+            unsafe_allow_html=True,
+        )
+
+    # --- Section 3: Co-Pilot Approval Queue ---
+    st.divider()
+    pending_df = store.list_proposals(status="PENDING")
+    section_title_fn(
+        f"3. Co-Pilot Trade Approval Queue ({len(pending_df)} Pending)",
+        "In Co-Pilot mode, TimesFM queues filtered trades here with a plain-English explanation and news check. Review and tap Approve or Reject — nothing executes without your say-so.",
+    )
+
+    if pending_df.empty:
+        st.info("No pending Co-Pilot proposals right now. Click **Run Autopilot Cycle Now (GPU)** above to scan live markets.")
+    else:
+        qa1, qa2 = st.columns([1.4, 3.6])
+        if qa1.button("Approve All Pending", type="primary", use_container_width=True, key="ap_approve_all"):
+            msgs = []
+            for pid in pending_df["id"].tolist():
+                msgs.append(approve_proposal(int(pid), cfg=cfg, store=store))
+            st.success(f"Executed {len(msgs)} approved paper trade(s)!")
+            st.rerun()
+        if qa2.button("Dismiss / Clear Pending Queue", key="ap_cancel_all"):
+            n_can = store.cancel_all_pending()
+            st.info(f"Dismissed {n_can} pending proposal(s).")
+            st.rerun()
+
+        for _, row in pending_df.iterrows():
+            pid = int(row["id"])
+            sym = str(row["ticker"])
+            act = str(row["action"])
+            col_c = "#10B981" if act in ("BUY", "ADD") else "#F59E0B"
+            links = asset_links(sym)
+            eli5_html = "".join(
+                f"<b>{p}</b>" if i % 2 == 1 else p
+                for i, p in enumerate(html.escape(str(row["eli5_summary"])).split("**"))
+            )
+            c_card, c_btns = st.columns([3.8, 1.2])
+            with c_card:
+                st.markdown(
+                    f"""<div class="exec-card" style="border-left-color:{col_c}; padding:11px 14px; margin-bottom:8px;">
+                      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
+                        <span>{_badge(f'{act} {sym}', col_c)} <b style="margin-left:6px;">${float(row['notional_dollars']):,.0f}</b> @ ${float(row['price']):,.2f} · Score <b>{float(row['confluence_score']):.0f}/100</b> · News: <b>{html.escape(str(row['news_status']))}</b></span>
+                        <span style="font-size:0.78rem; color:#94A3B8;">#{pid} · {html.escape(str(row['created_at']))} · <a href="{links['yahoo']}" target="_blank" style="color:#38BDF8;">Yahoo↗</a></span>
+                      </div>
+                      <p style="font-size:0.86rem; color:#E2E8F0; margin:7px 0 0 0;">{eli5_html}</p>
+                    </div>""",
+                    unsafe_allow_html=True,
+                )
+            with c_btns:
+                st.write("")
+                if st.button("✓ Approve", type="primary", use_container_width=True, key=f"ap_ok_{pid}"):
+                    try:
+                        m = approve_proposal(pid, cfg=cfg, store=store)
+                        st.success(m)
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Approval failed: {exc}")
+                if st.button("✕ Reject", use_container_width=True, key=f"ap_no_{pid}"):
+                    store.mark_proposal(pid, "REJECTED")
+                    store.log_event("DECISION", f"User rejected proposal #{pid} ({act} {sym}).", severity="INFO")
+                    st.rerun()
+
+    # --- Section 4: Master Red Kill-Switch & Safety Guardrails ---
+    st.divider()
+    g_left, g_right = st.columns([1.45, 1.0])
+
+    with g_left:
+        section_title_fn(
+            "4. Autonomous Guardrails, Trailing Stops & Options Auto-Exits",
+            "Saved to data/autopilot_config.json and obeyed instantly by both this UI and the 24/5 Docker scheduler daemon.",
+        )
+        full_dir = get_full_asset_directory()
+        all_syms = list(full_dir.keys())
+        default_u = [s for s in (cfg.universe or []) if s in all_syms]
+        u_sel = st.multiselect(
+            "Autopilot Watchlist Universe",
+            options=all_syms,
+            default=default_u or all_syms[:6],
+            key="ap_cfg_univ",
+        )
+        r1, r2, r3 = st.columns(3)
+        d_loss = r1.slider("Daily Loss Freeze (%)", 1.0, 10.0, float(cfg.daily_loss_limit_pct), 0.5, key="ap_dl", help="Auto-trips Kill-Switch if daily P&L drops below this %.")
+        m_dd = r2.slider("Max Drawdown Freeze (%)", 4.0, 25.0, float(cfg.max_drawdown_limit_pct), 1.0, key="ap_dd", help="Auto-trips Kill-Switch if portfolio drawdown from peak exceeds this %.")
+        tr_stop = r3.slider("Stock Trailing Stop (%)", 0.0, 12.0, float(cfg.trailing_stop_pct), 0.5, key="ap_tr", help="Ratchets stop-loss upward as a stock climbs to lock in profits (0 = off).")
+
+        o1, o2, o3 = st.columns(3)
+        opt_tp = o1.slider("Options Auto Take-Profit (%)", 25.0, 90.0, float(cfg.options_take_profit_pct), 5.0, key="ap_otp", help="OptionsANIMAL rule: auto-close options spreads at 50% of max profit.")
+        opt_sl = o2.slider("Options Auto Stop-Loss (%)", 20.0, 80.0, float(cfg.options_stop_loss_pct), 5.0, key="ap_osl", help="Auto-close options spreads if loss hits this % of debit/max loss.")
+        opt_dte = o3.slider("Options Auto-Exit DTE", 7, 30, int(cfg.options_close_dte), 1, key="ap_odte", help="Auto-close open options spreads at or below this many days to expiration.")
+
+        f1, f2, f3 = st.columns(3)
+        slip_bps = f1.slider("Realistic Slippage (bps)", 0.0, 30.0, float(cfg.slippage_bps), 1.0, key="ap_slip", help="Extra bid-ask slippage realism added on top of 5 bps commissions.")
+        en_macro = f2.checkbox("Macro Event Shield (FOMC/CPI/NFP)", value=cfg.enable_macro_shield, key="ap_en_mac")
+        en_news = f2.checkbox("Breaking News Red-Flag Filter", value=cfg.enable_news_shield, key="ap_en_news")
+        en_drift = f3.checkbox("Model Drift Auto-De-Risk", value=cfg.enable_drift_guard, key="ap_en_drift")
+        en_disc = f3.checkbox("Send Discord Autopilot Alerts", value=cfg.send_discord_alerts, key="ap_en_disc")
+        use_alp = f1.checkbox("Route to Alpaca Paper API", value=cfg.use_alpaca_paper, key="ap_use_alp", help="Send approved/auto stock orders to Alpaca Paper (with server-side bracket orders) instead of Local SQLite Paper.")
+
+        if st.button("Save Autopilot Guardrails", type="primary", use_container_width=True, key="ap_save_cfg"):
+            cfg.universe = u_sel or cfg.universe
+            cfg.daily_loss_limit_pct = d_loss
+            cfg.max_drawdown_limit_pct = m_dd
+            cfg.trailing_stop_pct = tr_stop
+            cfg.options_take_profit_pct = opt_tp
+            cfg.options_stop_loss_pct = opt_sl
+            cfg.options_close_dte = opt_dte
+            cfg.slippage_bps = slip_bps
+            cfg.enable_macro_shield = en_macro
+            cfg.enable_news_shield = en_news
+            cfg.enable_drift_guard = en_drift
+            cfg.send_discord_alerts = en_disc
+            cfg.use_alpaca_paper = use_alp
+            save_autopilot_config(cfg)
+            store.log_event("CONFIG", "Autopilot guardrails updated by user.", severity="INFO")
+            st.success("Autopilot guardrails saved — live for both UI and Docker background daemon!")
+
+    with g_right:
+        section_title_fn(
+            "5. Master Red Kill-Switch (Emergency Safety Brake)",
+            "Immediately freezes Autopilot to PAUSED, cancels all pending proposals, optionally closes EVERY open Stock/ETF, Options, and Futures paper position to cash, and alerts Discord.",
+        )
+        st.markdown(
+            """<div class="exec-card" style="border-left-color:#EF4444; background:#1A0D10;">
+              <h4 style="color:#FCA5A5; margin-bottom:6px;">Emergency Stop & Flatten</h4>
+              <p style="font-size:0.85rem; color:#FECACA;">Use this anytime markets go crazy or you want to instantly stop all automation and move 100% to cash.</p>
+            </div>""",
+            unsafe_allow_html=True,
+        )
+        flatten_chk = st.checkbox(
+            "Also close ALL open Stock/ETF, Options & Futures paper positions to cash",
+            value=True,
+            key="ap_ks_flatten",
+        )
+        confirm_ks = st.checkbox(
+            "I confirm I want to activate the Master Kill-Switch",
+            value=False,
+            key="ap_ks_confirm",
+        )
+        if st.button(
+            "🚨 ACTIVATE MASTER KILL-SWITCH",
+            use_container_width=True,
+            disabled=not confirm_ks,
+            key="ap_ks_trigger",
+        ):
+            acts = trigger_master_kill_switch(flatten_all_positions=flatten_chk, store=store)
+            st.error(" · ".join(acts))
+            st.rerun()
+
+        st.divider()
+        section_title_fn(
+            "Real-Time Data & Broker Bridges",
+            "Works out of the box with zero keys (Yahoo + Local Paper). Add optional free Alpaca Paper / Finnhub / IBKR Gateway keys below for sub-second streaming quotes & real broker paper execution.",
+        )
+        for card in get_broker_connectivity_status():
+            c_col = "#10B981" if card["status"] in ("CONNECTED", "CONFIGURED") else ("#94A3B8" if card["status"] == "NOT CONFIGURED" else "#EF4444")
+            st.markdown(
+                f'<div style="background:#0B1220; border:1px solid #1E293B; border-left:3px solid {c_col}; border-radius:8px; padding:8px 11px; margin-bottom:6px; font-size:0.82rem;">'
+                f'<b>{html.escape(card["name"])}</b> — <span style="color:{c_col}; font-weight:700;">{html.escape(card["status"])}</span><br/>'
+                f'<span style="color:#94A3B8;">{html.escape(card["detail"])}</span></div>',
+                unsafe_allow_html=True,
+            )
+
+        with st.expander("Configure Optional Broker / Real-Time API Keys (Saved Locally Only)"):
+            cur_k = load_broker_keys()
+            k_alp_id = st.text_input("Alpaca Paper API Key", value=cur_k["alpaca_api_key"], type="password", key="bk_alp_id")
+            k_alp_sec = st.text_input("Alpaca Paper Secret Key", value=cur_k["alpaca_secret_key"], type="password", key="bk_alp_sec")
+            k_finn = st.text_input("Finnhub Real-Time API Key (Free Tier)", value=cur_k["finnhub_api_key"], type="password", key="bk_finn")
+            k_ibkr = st.text_input("IBKR Client Portal Gateway URL", value=cur_k["ibkr_gateway_url"], placeholder="https://host.docker.internal:5000", key="bk_ibkr")
+            if st.button("Save Broker & Data Keys Locally", use_container_width=True, key="bk_save"):
+                save_broker_keys(k_alp_id, k_alp_sec, k_finn, k_ibkr)
+                st.success("Saved locally in gitignored data/broker_keys.json!")
+                st.rerun()
+
+    # --- Section 6: Permanent Autopilot Activity & Audit Log ---
+    st.divider()
+    section_title_fn(
+        "6. Live Autopilot Activity & Audit Trail",
+        "Permanent SQLite log of every scheduled scan, trailing-stop ratchet, OptionsANIMAL auto-exit, news block, circuit-breaker event, and trade execution.",
+    )
+    ev_df = store.list_events(limit=80)
+    if ev_df.empty:
+        st.caption("No autopilot events recorded yet. Click **Run Autopilot Cycle Now (GPU)** above to record your first cycle.")
+    else:
+        st.dataframe(
+            ev_df[["id", "timestamp", "severity", "category", "message"]],
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "id": st.column_config.NumberColumn("ID", format="%d"),
+                "timestamp": st.column_config.Column("Timestamp"),
+                "severity": st.column_config.Column("Level"),
+                "category": st.column_config.Column("Event"),
+                "message": st.column_config.Column("Details"),
+            },
+        )

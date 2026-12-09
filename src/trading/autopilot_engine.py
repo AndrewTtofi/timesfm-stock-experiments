@@ -1,0 +1,570 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
+import pandas as pd
+
+from src.evaluation.prediction_ledger import LivePredictionLedger
+from src.models.timesfm_2p5 import TimesFM2p5Forecaster
+from src.trading.alerts import send_alert_message
+from src.trading.autopilot_state import (
+    AutopilotConfig,
+    AutopilotStore,
+    load_autopilot_config,
+    save_autopilot_config,
+)
+from src.trading.broker_bridge import (
+    fetch_realtime_quote,
+    submit_alpaca_paper_bracket_order,
+)
+from src.trading.derivatives_paper import DerivativesPaperJournal
+from src.trading.live_tracker import mark_derivatives_position_live
+from src.trading.market_shields import (
+    DriftGuardReport,
+    MacroShieldReport,
+    VixRegimeReport,
+    check_news_red_flags,
+    evaluate_macro_calendar_shield,
+    evaluate_model_drift_guard,
+    evaluate_vix_regime,
+)
+from src.trading.paper_broker import LocalPaperBroker
+from src.trading.signals import RiskGuardrails, generate_trade_suggestions
+
+
+@dataclass
+class AutopilotCycleResult:
+    timestamp: str
+    mode: str
+    kill_switch_active: bool
+    vix_report: VixRegimeReport
+    macro_report: MacroShieldReport
+    drift_report: DriftGuardReport
+    combined_risk_multiplier: float
+    trailing_stops_updated: int = 0
+    stock_exits_triggered: int = 0
+    deriv_exits_triggered: int = 0
+    predictions_graded: int = 0
+    proposals_queued: int = 0
+    auto_trades_executed: int = 0
+    news_blocks: int = 0
+    actions_taken: list[str] = field(default_factory=list)
+
+
+def _update_stock_trailing_stop(broker: LocalPaperBroker, ticker: str, new_stop: float) -> None:
+    """Ratchet a stock position's stop-loss upward in SQLite LocalPaperBroker."""
+    now = datetime.now(timezone.utc).isoformat()
+    with broker._connect() as conn:
+        conn.execute(
+            "UPDATE positions SET stop_loss = ?, updated_at = ? WHERE ticker = ?",
+            (float(new_stop), now, ticker.strip().upper()),
+        )
+
+
+def _manage_open_derivatives_positions(
+    cfg: AutopilotConfig,
+    journal: DerivativesPaperJournal,
+    store: AutopilotStore,
+    price_cache: dict[str, float],
+) -> tuple[int, list[str]]:
+    """Enforce OptionsANIMAL 50% profit / 45% stop / 21-DTE exit rules & Futures bracket stops."""
+    open_df = journal.list_positions(status="OPEN")
+    if open_df.empty:
+        return 0, []
+
+    exits = 0
+    notes: list[str] = []
+    today = datetime.now(timezone.utc).date()
+
+    for _, row in open_df.iterrows():
+        r = row.to_dict()
+        pid = int(r["id"])
+        sym = str(r["ticker"]).upper()
+        a_type = str(r["asset_type"])
+        out = mark_derivatives_position_live(r, price_cache=price_cache)
+        reason = ""
+
+        if a_type == "Options":
+            max_p = float(r["max_profit"]) if (r.get("max_profit") is not None and pd.notna(r["max_profit"])) else None
+            max_l = float(r["max_loss"]) if (r.get("max_loss") is not None and pd.notna(r["max_loss"])) else out.invested
+            exp_s = str(r.get("expiration") or "")
+            dte_left: int | None = None
+            if len(exp_s) == 10:
+                try:
+                    dte_left = (datetime.strptime(exp_s, "%Y-%m-%d").date() - today).days
+                except Exception:
+                    dte_left = None
+
+            if max_p and max_p > 0 and out.pnl_dollars >= max_p * (cfg.options_take_profit_pct / 100.0):
+                reason = f"OptionsANIMAL Take-Profit hit (+${out.pnl_dollars:,.2f} ≥ {cfg.options_take_profit_pct:.0f}% of max profit)"
+            elif max_l > 0 and out.pnl_dollars <= -(max_l * (cfg.options_stop_loss_pct / 100.0)):
+                reason = f"Options Stop-Loss hit (-${abs(out.pnl_dollars):,.2f} ≥ {cfg.options_stop_loss_pct:.0f}% max loss)"
+            elif dte_left is not None and dte_left <= int(cfg.options_close_dte):
+                reason = f"OptionsANIMAL {cfg.options_close_dte}-DTE Time Exit ({dte_left}d remaining — avoiding gamma/assignment risk)"
+        else:
+            # Futures / ETF Proxy bracket stop & target
+            direction = str(r.get("direction") or "LONG").upper()
+            stop_lv = float(r["stop_level"]) if (r.get("stop_level") is not None and pd.notna(r["stop_level"])) else None
+            targ_lv = float(r["target_level"]) if (r.get("target_level") is not None and pd.notna(r["target_level"])) else None
+            live_p = out.live_underlying_price
+            if direction == "SHORT":
+                if stop_lv and live_p >= stop_lv:
+                    reason = f"Futures SHORT Stop-Loss hit (${live_p:,.2f} ≥ ${stop_lv:,.2f})"
+                elif targ_lv and live_p <= targ_lv:
+                    reason = f"Futures SHORT Profit Target hit (${live_p:,.2f} ≤ ${targ_lv:,.2f})"
+            else:
+                if stop_lv and live_p <= stop_lv:
+                    reason = f"Futures LONG Stop-Loss hit (${live_p:,.2f} ≤ ${stop_lv:,.2f})"
+                elif targ_lv and live_p >= targ_lv:
+                    reason = f"Futures LONG Profit Target hit (${live_p:,.2f} ≥ ${targ_lv:,.2f})"
+
+        if reason:
+            # Apply realistic friction on exit
+            friction = out.invested * ((cfg.fee_bps + cfg.slippage_bps) / 10_000.0)
+            net_pnl = round(out.pnl_dollars - friction, 2)
+            journal.close_position(pid, exit_spot=out.live_underlying_price, realized_pnl=net_pnl)
+            msg = f"AUTO-CLOSED {a_type} #{pid} {sym}: {reason} (Net P&L ${net_pnl:+,.2f})"
+            store.log_event("AUTO_EXIT", msg, severity="WARNING" if net_pnl < 0 else "SUCCESS")
+            notes.append(msg)
+            exits += 1
+
+    return exits, notes
+
+
+def approve_proposal(
+    prop_id: int,
+    cfg: AutopilotConfig | None = None,
+    broker: LocalPaperBroker | None = None,
+    store: AutopilotStore | None = None,
+) -> str:
+    """Execute one pending Co-Pilot trade proposal into Local Paper (or Alpaca Paper)."""
+    c = cfg or load_autopilot_config()
+    st_db = store or AutopilotStore()
+    bk = broker or LocalPaperBroker()
+    prop = st_db.get_proposal(prop_id)
+    if not prop or prop["status"] != "PENDING":
+        return f"Proposal #{prop_id} is no longer pending."
+
+    sym = str(prop["ticker"]).upper()
+    action = str(prop["action"]).upper()
+    side = "BUY" if action in ("BUY", "ADD") else "SELL"
+    notional = float(prop["notional_dollars"])
+    live_p, feed = fetch_realtime_quote(sym, fallback=float(prop["price"]))
+    total_friction = c.fee_bps + c.slippage_bps
+
+    if c.use_alpaca_paper:
+        res = submit_alpaca_paper_bracket_order(
+            ticker=sym,
+            side=side,
+            notional_dollars=notional,
+            entry_price=live_p,
+            stop_loss=prop["stop_loss"],
+            take_profit=prop["take_profit"],
+        )
+        msg = f"Approved #{prop_id} → Alpaca Paper {side} {sym} ${notional:,.0f} @ ${live_p:,.2f} ({feed}, id={res.get('id')})"
+    else:
+        bk.execute_order(
+            ticker=sym,
+            side=side,
+            notional_dollars=notional,
+            price=live_p,
+            fee_bps=total_friction,
+            stop_loss=prop["stop_loss"] if side == "BUY" else None,
+            take_profit=prop["take_profit"] if side == "BUY" else None,
+            source="autopilot_approved",
+            rationale=f"Co-Pilot Approved #{prop_id}: {prop['rationale']}",
+        )
+        msg = f"Approved #{prop_id} → Local Paper {side} {sym} ${notional:,.0f} @ ${live_p:,.2f} ({feed}, {total_friction:.0f}bps friction)"
+
+    st_db.mark_proposal(prop_id, "APPROVED")
+    st_db.log_event("EXECUTION", msg, severity="SUCCESS")
+    return msg
+
+
+def trigger_master_kill_switch(
+    flatten_all_positions: bool = True,
+    reason: str = "Manual Master Kill-Switch activated by user",
+    cfg_path=None,
+    broker: LocalPaperBroker | None = None,
+    journal: DerivativesPaperJournal | None = None,
+    store: AutopilotStore | None = None,
+) -> list[str]:
+    """Emergency safety brake: pause Autopilot, cancel pending queue, and optionally flatten all paper books to cash."""
+    cfg = load_autopilot_config(cfg_path) if cfg_path else load_autopilot_config()
+    cfg.kill_switch_active = True
+    cfg.kill_switch_reason = reason
+    cfg.mode = "PAUSED"
+    if cfg_path:
+        save_autopilot_config(cfg, cfg_path)
+    else:
+        save_autopilot_config(cfg)
+
+    st_db = store or AutopilotStore()
+    bk = broker or LocalPaperBroker()
+    dj = journal or DerivativesPaperJournal()
+
+    actions: list[str] = [f"KILL-SWITCH ACTIVE: Autopilot set to PAUSED ({reason})."]
+    cancelled = st_db.cancel_all_pending()
+    if cancelled:
+        actions.append(f"Cancelled {cancelled} pending Co-Pilot proposal(s).")
+
+    if flatten_all_positions:
+        # 1. Flatten all open Stock/ETF Paper positions
+        pos_map = bk.get_positions_raw()
+        for sym, pos in pos_map.items():
+            live_p, _ = fetch_realtime_quote(sym, fallback=float(pos["avg_cost"]))
+            val = float(pos["shares"]) * live_p
+            if val > 0.5:
+                bk.execute_order(
+                    ticker=sym,
+                    side="SELL",
+                    notional_dollars=val,
+                    price=live_p,
+                    fee_bps=cfg.fee_bps + cfg.slippage_bps,
+                    source="master_kill_switch",
+                    rationale=f"Emergency flatten: {reason}",
+                )
+                actions.append(f"Flattened Stock/ETF {sym} (${val:,.2f} @ ${live_p:,.2f}).")
+
+        # 2. Flatten all open Options & Futures Paper positions
+        open_d = dj.list_positions(status="OPEN")
+        price_cache: dict[str, float] = {}
+        if not open_d.empty:
+            for _, row in open_d.iterrows():
+                r = row.to_dict()
+                out = mark_derivatives_position_live(r, price_cache=price_cache)
+                dj.close_position(int(r["id"]), exit_spot=out.live_underlying_price, realized_pnl=out.pnl_dollars)
+                actions.append(
+                    f"Flattened {r['asset_type']} #{r['id']} {r['ticker']} (Realized P&L ${out.pnl_dollars:+,.2f})."
+                )
+
+    summary = " | ".join(actions)
+    st_db.log_event("KILL_SWITCH", summary, severity="CRITICAL")
+    if cfg.send_discord_alerts:
+        try:
+            send_alert_message(
+                f"🚨 **MASTER KILL-SWITCH TRIGGERED**\n{summary}",
+                discord_payload={
+                    "username": "TimesFM Autopilot Guard",
+                    "embeds": [
+                        {
+                            "title": "🚨 Master Kill-Switch Activated",
+                            "description": "\n".join(f"• {a}" for a in actions),
+                            "color": 0xEF4444,
+                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                        }
+                    ],
+                },
+            )
+        except Exception:
+            pass
+    return actions
+
+
+def send_daily_discord_briefing(
+    label: str = "Daily Market & Autopilot Briefing",
+    cfg: AutopilotConfig | None = None,
+    broker: LocalPaperBroker | None = None,
+    journal: DerivativesPaperJournal | None = None,
+    ledger: LivePredictionLedger | None = None,
+) -> list[str]:
+    """Compile and send a rich Morning/Evening briefing embed to Discord."""
+    c = cfg or load_autopilot_config()
+    bk = broker or LocalPaperBroker()
+    dj = journal or DerivativesPaperJournal()
+    led = ledger or LivePredictionLedger()
+
+    vix = evaluate_vix_regime()
+    macro = evaluate_macro_calendar_shield()
+    drift = evaluate_model_drift_guard(led)
+
+    pos_raw = bk.get_positions_raw()
+    live_prices = {sym: fetch_realtime_quote(sym, fallback=p["avg_cost"])[0] for sym, p in pos_raw.items()}
+    snap = bk.get_snapshot(live_prices, record_history=False)
+
+    deriv_open = dj.list_positions(status="OPEN")
+    deriv_pnl = 0.0
+    deriv_inv = 0.0
+    p_cache: dict[str, float] = dict(live_prices)
+    if not deriv_open.empty:
+        for _, r in deriv_open.iterrows():
+            out = mark_derivatives_position_live(r.to_dict(), price_cache=p_cache)
+            deriv_inv += out.invested
+            deriv_pnl += out.pnl_dollars
+
+    sc = led.get_scorecard()
+    hit_txt = f"{sc['hit_rate_pct']:.1f}%" if sc.get("hit_rate_pct") is not None else "Pending"
+
+    payload = {
+        "username": "TimesFM Autopilot Desk",
+        "embeds": [
+            {
+                "title": f"📊 {label} ({c.mode})",
+                "color": 0xEF4444 if c.kill_switch_active else (0x10B981 if snap.total_return_pct >= 0 else 0xF59E0B),
+                "fields": [
+                    {
+                        "name": "Market Shields & Regime",
+                        "value": (
+                            f"**VIX Regime:** `{vix.regime}` ({vix.summary})\n"
+                            f"**Macro Shield:** `{macro.status}` ({macro.summary})\n"
+                            f"**Model Drift Guard:** `{drift.status}` ({drift.summary})"
+                        ),
+                        "inline": False,
+                    },
+                    {
+                        "name": "Stock/ETF Paper Portfolio",
+                        "value": (
+                            f"**Equity:** `${snap.total_equity:,.2f}` · **Cash:** `${snap.cash:,.2f}` · "
+                            f"**Return:** `{snap.total_return_pct:+.2f}%` · **Drawdown:** `{snap.drawdown_pct:.2f}%`"
+                        ),
+                        "inline": False,
+                    },
+                    {
+                        "name": "Options & Futures Paper Book",
+                        "value": (
+                            f"**Open Positions:** `{len(deriv_open)}` · **Capital Reserved:** `${deriv_inv:,.2f}` · "
+                            f"**Est. Live P&L:** `${deriv_pnl:+,.2f}`"
+                        ),
+                        "inline": False,
+                    },
+                    {
+                        "name": "Live Prediction Ledger Scorecard",
+                        "value": f"**Total Logged:** `{sc['total']}` · **Graded:** `{sc['graded']}` · **Direction Hit Rate:** `{hit_txt}`",
+                        "inline": False,
+                    },
+                ],
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+        ],
+    }
+    plain = f"{label} ({c.mode}): Stock Equity ${snap.total_equity:,.2f} ({snap.total_return_pct:+.2f}%), Deriv P&L ${deriv_pnl:+,.2f}, VIX={vix.regime}"
+    return send_alert_message(plain, discord_payload=payload)
+
+
+def run_autopilot_cycle(
+    forecaster: TimesFM2p5Forecaster,
+    cfg: AutopilotConfig | None = None,
+    broker: LocalPaperBroker | None = None,
+    journal: DerivativesPaperJournal | None = None,
+    ledger: LivePredictionLedger | None = None,
+    store: AutopilotStore | None = None,
+    force_scan_even_if_paused: bool = False,
+) -> AutopilotCycleResult:
+    """Execute one complete autonomous monitoring, risk-shield, trailing-stop, and signal cycle."""
+    c = cfg or load_autopilot_config()
+    bk = broker or LocalPaperBroker()
+    dj = journal or DerivativesPaperJournal()
+    led = ledger or LivePredictionLedger()
+    st_db = store or AutopilotStore()
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+    # 1. Evaluate all 3 Intelligence Shields
+    vix_rep = evaluate_vix_regime()
+    macro_rep = evaluate_macro_calendar_shield() if c.enable_macro_shield else MacroShieldReport("DISABLED", 1.0, [], "Macro shield disabled.")
+    drift_rep = evaluate_model_drift_guard(led) if c.enable_drift_guard else DriftGuardReport("DISABLED", 0, None, None, 1.0, "Drift guard disabled.")
+    combined_mult = round(min(vix_rep.size_multiplier, macro_rep.size_multiplier, drift_rep.size_multiplier), 2)
+
+    res = AutopilotCycleResult(
+        timestamp=now_str,
+        mode=c.mode,
+        kill_switch_active=c.kill_switch_active,
+        vix_report=vix_rep,
+        macro_report=macro_rep,
+        drift_report=drift_rep,
+        combined_risk_multiplier=combined_mult,
+    )
+
+    # 2. Always auto-grade matured predictions in the Prediction Ledger
+    try:
+        graded = led.grade_due_predictions()
+        res.predictions_graded = graded
+        if graded > 0:
+            msg = f"Auto-graded {graded} matured prediction(s) in Live Prediction Ledger."
+            res.actions_taken.append(msg)
+            st_db.log_event("LEDGER", msg, severity="INFO")
+    except Exception:
+        pass
+
+    # 3. Monitor open Stock/ETF positions (Trailing Stops + Hard Stops + Circuit Breakers)
+    pos_raw = bk.get_positions_raw()
+    price_cache: dict[str, float] = {}
+    for sym, pos in pos_raw.items():
+        live_p, _ = fetch_realtime_quote(sym, fallback=float(pos["avg_cost"]))
+        price_cache[sym] = live_p
+        # Ratchet trailing stop upward as winners rise!
+        if c.trailing_stop_pct > 0 and sym != "SGOV" and live_p > float(pos["avg_cost"]):
+            candidate_stop = round(live_p * (1.0 - c.trailing_stop_pct / 100.0), 2)
+            cur_stop = float(pos.get("stop_loss") or 0.0)
+            if candidate_stop > cur_stop + 0.01:
+                _update_stock_trailing_stop(bk, sym, candidate_stop)
+                res.trailing_stops_updated += 1
+                msg = f"Trailing stop ratcheted UP on {sym}: ${cur_stop:,.2f} → ${candidate_stop:,.2f} (live ${live_p:,.2f})."
+                res.actions_taken.append(msg)
+                st_db.log_event("TRAILING_STOP", msg, severity="INFO")
+
+    # Trigger any hit stop-losses or take-profits
+    if price_cache:
+        triggered = bk.check_and_trigger_stops(price_cache, fee_bps=c.fee_bps + c.slippage_bps)
+        for t_msg in triggered:
+            res.stock_exits_triggered += 1
+            res.actions_taken.append(t_msg)
+            st_db.log_event("AUTO_EXIT", t_msg, severity="WARNING")
+
+    # 4. Monitor open Options & Futures Paper positions (50% profit, 45% stop, 21 DTE, bracket stops)
+    d_exits, d_notes = _manage_open_derivatives_positions(c, dj, st_db, price_cache)
+    res.deriv_exits_triggered = d_exits
+    res.actions_taken.extend(d_notes)
+
+    # 5. Check Daily Loss & Max Drawdown Circuit-Breakers
+    snap = bk.get_snapshot(price_cache, record_history=True)
+    if snap.daily_pnl_pct <= -abs(c.daily_loss_limit_pct):
+        c.kill_switch_active = True
+        c.kill_switch_reason = f"Daily loss circuit-breaker hit ({snap.daily_pnl_pct:.2f}% ≤ -{c.daily_loss_limit_pct:.1f}%)"
+        c.mode = "PAUSED"
+        save_autopilot_config(c)
+        res.kill_switch_active = True
+        res.mode = "PAUSED"
+        msg = f"CIRCUIT-BREAKER TRIPPED: {c.kill_switch_reason} — new entries frozen!"
+        res.actions_taken.append(msg)
+        st_db.log_event("CIRCUIT_BREAKER", msg, severity="CRITICAL")
+        return res
+
+    if snap.drawdown_pct <= -abs(c.max_drawdown_limit_pct):
+        c.kill_switch_active = True
+        c.kill_switch_reason = f"Max drawdown kill-switch hit ({snap.drawdown_pct:.2f}% ≤ -{c.max_drawdown_limit_pct:.1f}%)"
+        c.mode = "PAUSED"
+        save_autopilot_config(c)
+        res.kill_switch_active = True
+        res.mode = "PAUSED"
+        msg = f"CIRCUIT-BREAKER TRIPPED: {c.kill_switch_reason} — new entries frozen!"
+        res.actions_taken.append(msg)
+        st_db.log_event("CIRCUIT_BREAKER", msg, severity="CRITICAL")
+        return res
+
+    if c.kill_switch_active or (c.mode == "PAUSED" and not force_scan_even_if_paused):
+        st_db.log_event("CYCLE", f"Cycle completed in {c.mode} mode (monitoring only; no new entries).", severity="INFO")
+        return res
+
+    # 6. Run GPU TimesFM Signal Scan with Shield-Adjusted Risk Guardrails
+    eff_max_pos = max(4.0, round(c.max_position_pct * combined_mult, 1))
+    eff_target_vol = max(5.0, round(c.target_annual_vol_pct * combined_mult, 1))
+    guardrails = RiskGuardrails(
+        max_position_pct=eff_max_pos,
+        min_cash_reserve_pct=c.min_cash_reserve_pct,
+        target_annual_vol_pct=eff_target_vol,
+        max_risk_per_trade_pct=c.max_risk_per_trade_pct,
+        max_drawdown_pct=c.max_drawdown_limit_pct,
+    )
+    universe = list(dict.fromkeys((c.universe or []) + list(pos_raw.keys())))
+    suggestions, _errs = generate_trade_suggestions(
+        tickers=universe,
+        forecaster=forecaster,
+        portfolio_equity=snap.total_equity,
+        current_positions=snap.positions,
+        current_daily_pnl_pct=snap.daily_pnl_pct,
+        current_drawdown_pct=snap.drawdown_pct,
+        horizon_days=c.horizon_days,
+        guardrails=guardrails,
+        check_earnings=True,
+    )
+
+    actionable = [s for s in suggestions if s.action in ("BUY", "ADD", "TRIM", "SELL") and abs(s.suggested_dollars) >= 25.0]
+    for sig in actionable:
+        news_rep = (
+            check_news_red_flags(sig.ticker)
+            if (c.enable_news_shield and sig.action in ("BUY", "ADD"))
+            else None
+        )
+        news_status = news_rep.status if news_rep else "SKIPPED"
+        trade_dollars = abs(sig.suggested_dollars)
+
+        if news_rep and news_rep.block_buy:
+            res.news_blocks += 1
+            msg = f"NEWS SHIELD BLOCKED {sig.action} {sig.ticker}: {news_rep.summary}"
+            res.actions_taken.append(msg)
+            st_db.log_event("NEWS_SHIELD", msg, severity="WARNING")
+            continue
+        if news_rep and news_rep.size_multiplier < 1.0:
+            trade_dollars = round(trade_dollars * news_rep.size_multiplier, 2)
+
+        side_word = "BUY" if sig.action in ("BUY", "ADD") else "SELL"
+        eli5 = (
+            f"AI suggests to **{side_word} ${trade_dollars:,.0f}** of **{sig.ticker}** ({sig.name}) at **${sig.current_price:,.2f}**. "
+            f"TimesFM expects **{sig.projected_move_pct:+.1f}%** over {c.horizon_days} days; "
+            f"safety stop at **${sig.stop_loss_price:,.2f}**, goal at **${sig.take_profit_price:,.2f}**. "
+            f"Shields: VIX={vix_rep.regime}, News={news_status}."
+        )
+
+        if c.mode == "FULL_AUTO_PAPER" and not c.kill_switch_active:
+            total_friction = c.fee_bps + c.slippage_bps
+            try:
+                if c.use_alpaca_paper:
+                    submit_alpaca_paper_bracket_order(
+                        ticker=sig.ticker,
+                        side=side_word,
+                        notional_dollars=trade_dollars,
+                        entry_price=sig.current_price,
+                        stop_loss=sig.stop_loss_price if side_word == "BUY" else None,
+                        take_profit=sig.take_profit_price if side_word == "BUY" else None,
+                    )
+                else:
+                    bk.execute_order(
+                        ticker=sig.ticker,
+                        side=side_word,
+                        notional_dollars=trade_dollars,
+                        price=sig.current_price,
+                        fee_bps=total_friction,
+                        stop_loss=sig.stop_loss_price if side_word == "BUY" else None,
+                        take_profit=sig.take_profit_price if side_word == "BUY" else None,
+                        source="autopilot_full_auto",
+                        rationale=f"Full-Auto ({vix_rep.regime} {combined_mult:.2f}x): {sig.rationale}",
+                    )
+                res.auto_trades_executed += 1
+                msg = f"FULL-AUTO {side_word} {sig.ticker} ${trade_dollars:,.0f} @ ${sig.current_price:,.2f} (Score {sig.confluence_score:.0f}/100)"
+                res.actions_taken.append(msg)
+                st_db.log_event("AUTO_EXECUTION", msg, severity="SUCCESS")
+            except Exception as exc:
+                st_db.log_event("ERROR", f"Auto-exec failed for {sig.ticker}: {exc}", severity="ERROR")
+        else:
+            st_db.queue_proposal(
+                ticker=sig.ticker,
+                action=sig.action,
+                notional_dollars=trade_dollars,
+                price=sig.current_price,
+                stop_loss=sig.stop_loss_price,
+                take_profit=sig.take_profit_price,
+                confluence_score=sig.confluence_score,
+                news_status=news_status,
+                eli5_summary=eli5,
+                rationale=sig.rationale,
+            )
+            res.proposals_queued += 1
+
+    summary_line = (
+        f"Cycle done ({c.mode} · Shield {combined_mult:.2f}x): "
+        f"{res.trailing_stops_updated} trailing stops, {res.stock_exits_triggered + res.deriv_exits_triggered} exits, "
+        f"{res.proposals_queued} queued, {res.auto_trades_executed} auto-executed, {res.news_blocks} news blocks."
+    )
+    st_db.log_event("CYCLE", summary_line, severity="INFO")
+
+    if c.send_discord_alerts and (res.auto_trades_executed or res.stock_exits_triggered or res.deriv_exits_triggered or res.proposals_queued):
+        try:
+            send_alert_message(
+                f"🤖 **Autopilot Update:** {summary_line}",
+                discord_payload={
+                    "username": "TimesFM Autopilot",
+                    "embeds": [
+                        {
+                            "title": f"🤖 Autopilot Cycle Report ({c.mode})",
+                            "description": summary_line + ("\n\n" + "\n".join(f"• {a}" for a in res.actions_taken[:8]) if res.actions_taken else ""),
+                            "color": 0x10B981,
+                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                        }
+                    ],
+                },
+            )
+        except Exception:
+            pass
+
+    return res

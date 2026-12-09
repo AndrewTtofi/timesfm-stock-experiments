@@ -45,6 +45,7 @@ from app.benchmarks_ui import (
     render_portfolio_benchmark_section,
     render_significance_section,
 )
+from app.autopilot_ui import render_autopilot_tab
 from app.derivatives_ui import render_futures_tab, render_options_tab
 from app.experiments_ui import render_experiments_tab
 from app.planner_ui import render_investment_planner_tab
@@ -1644,10 +1645,11 @@ def render_track_record_tab() -> None:
 
 def main() -> None:
     prepost = render_header()
-    tab_planner, tab_experiments, tab_ask, tab_overview, tab_deep, tab_scenarios, tab_desk, tab_options, tab_futures, tab_track = st.tabs(
+    tab_planner, tab_experiments, tab_autopilot, tab_ask, tab_overview, tab_deep, tab_scenarios, tab_desk, tab_options, tab_futures, tab_track = st.tabs(
         [
             "Investment Planner",
             "My Experiments",
+            "Autopilot",
             "Ask & Query",
             "Market Overview",
             "Stock / ETF Deep Dive",
@@ -1669,6 +1671,13 @@ def main() -> None:
         )
     with tab_experiments:
         render_experiments_tab(
+            section_title_fn=section_title,
+            info_icon_fn=info_icon_html,
+            column_help_fn=column_help_config,
+        )
+    with tab_autopilot:
+        render_autopilot_tab(
+            get_forecaster_fn=get_fm,
             section_title_fn=section_title,
             info_icon_fn=info_icon_html,
             column_help_fn=column_help_config,
