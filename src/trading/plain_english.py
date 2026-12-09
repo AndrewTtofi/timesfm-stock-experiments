@@ -231,3 +231,111 @@ def explain_position_eli5(
         f"You put **${invested:,.2f}** into **{ticker}** (betting it will **{bet_txt}**) on **{opened_str}**. "
         f"Right now it {verb} **${current_value:,.2f}**, so you are {mood}.{extra}"
     )
+
+
+def explain_autopilot_proposal_layman(
+    ticker: str,
+    action: str,
+    notional_dollars: float,
+    price: float,
+    stop_loss: float | None,
+    take_profit: float | None,
+    confluence_score: float,
+    news_status: str,
+    asset_full_name: str,
+    asset_plain_desc: str,
+    asset_category: str = "",
+) -> dict[str, object]:
+    """Translate an Autopilot Co-Pilot proposal into crystal-clear layman's English with exact $ gain / $ loss."""
+    sym = ticker.strip().upper()
+    act = action.strip().upper()
+    is_buy = act in ("BUY", "ADD")
+    shares = (notional_dollars / price) if price > 0 else 0.0
+
+    # Compute exact dollar gain to take-profit and exact dollar loss to stop-loss
+    if is_buy and price > 0:
+        if take_profit and take_profit > price:
+            gain_pct = ((take_profit / price) - 1.0) * 100.0
+            gain_dollars = notional_dollars * (gain_pct / 100.0)
+        else:
+            gain_pct = 6.0
+            gain_dollars = notional_dollars * 0.06
+        if stop_loss and 0 < stop_loss < price:
+            loss_pct = ((price - stop_loss) / price) * 100.0
+            loss_dollars = notional_dollars * (loss_pct / 100.0)
+        else:
+            loss_pct = 4.0
+            loss_dollars = notional_dollars * 0.04
+    else:
+        # SELL / TRIM reduces risk / locks in cash
+        gain_pct = 0.0
+        gain_dollars = 0.0
+        loss_pct = 0.0
+        loss_dollars = 0.0
+
+    rr = round(gain_dollars / loss_dollars, 1) if loss_dollars > 0.5 else 0.0
+
+    # Plain-English ride / bumpiness label
+    if loss_pct <= 2.5 or "Bond" in asset_category or "Cash" in asset_category:
+        bumpiness = "Calm & Steady (small daily swings)"
+    elif loss_pct <= 5.5:
+        bumpiness = "Moderate Ride (normal stock ups & downs)"
+    else:
+        bumpiness = "Bumpy Rollercoaster (bigger swings — higher risk!)"
+
+    # Plain-English news verdict
+    news_u = (news_status or "").upper()
+    if news_u == "RED_FLAG":
+        news_plain = "⚠️ Caution: At least one negative news headline showed up recently, so size was trimmed."
+    elif news_u == "POSITIVE":
+        news_plain = "✅ Clean news check (recent headlines look positive)."
+    elif news_u == "CLEAR":
+        news_plain = "✅ Clean news check — no sudden bad-news red flags found."
+    else:
+        news_plain = "ℹ️ News check skipped or unavailable — relying on price trend & safety stop."
+
+    if is_buy:
+        action_plain = (
+            f"Buy **${notional_dollars:,.0f}** of **{sym}** ({asset_full_name}) — about **{shares:.3f} shares** at **${price:,.2f}** each."
+        )
+        why_plain = (
+            f"The AI gave this a **{confluence_score:.0f}/100** strength score because its recent price trend and forecast point upward. "
+            + (f"For every **$1** you risk to the safety brake, you're aiming to make about **${rr:.1f}**." if rr > 0 else "")
+        )
+        risk_plain = (
+            f"If the price drops to **${stop_loss:,.2f}**, our automatic safety brake sells to cap your loss near **-${loss_dollars:,.0f} (-{loss_pct:.1f}%)**. "
+            f"(Note: sudden overnight crashes can occasionally slip slightly past a stop-loss.)"
+            if (stop_loss and stop_loss > 0)
+            else f"Stock prices can drop unexpectedly — expect swings around **±${loss_dollars:,.0f}**."
+        )
+        outcome_plain = (
+            f"If it reaches the AI's goal of **${take_profit:,.2f}**, you make about **+${gain_dollars:,.0f} (+{gain_pct:.1f}%)**."
+            if (take_profit and take_profit > price)
+            else f"Targeting steady growth of roughly **+${gain_dollars:,.0f}**."
+        )
+    else:
+        action_plain = (
+            f"Sell/Trim **${notional_dollars:,.0f}** of **{sym}** ({asset_full_name}) back into safe cash at **${price:,.2f}**."
+        )
+        why_plain = (
+            f"The AI suggests taking money off the table (score **{confluence_score:.0f}/100**) because upside looks weaker or risk is elevated."
+        )
+        risk_plain = "Selling moves money into cash — you avoid further drops, though you could miss out if the stock bounces higher."
+        outcome_plain = f"Locks **${notional_dollars:,.0f}** back into safe cash immediately."
+
+    return {
+        "is_buy": is_buy,
+        "shares": round(shares, 4),
+        "gain_dollars": round(gain_dollars, 2),
+        "gain_pct": round(gain_pct, 1),
+        "loss_dollars": round(loss_dollars, 2),
+        "loss_pct": round(loss_pct, 1),
+        "rr_ratio": rr,
+        "what_it_is": asset_plain_desc,
+        "bumpiness": bumpiness,
+        "action_plain": action_plain,
+        "why_plain": why_plain,
+        "risk_plain": risk_plain,
+        "outcome_plain": outcome_plain,
+        "news_plain": news_plain,
+    }

@@ -6,8 +6,15 @@ from typing import Callable
 import pandas as pd
 import streamlit as st
 
-from app.analytics import asset_links, get_full_asset_directory
+from app.analytics import (
+    asset_category,
+    asset_description,
+    asset_links,
+    asset_name,
+    get_full_asset_directory,
+)
 from src.models.timesfm_2p5 import TimesFM2p5Forecaster
+from src.trading.plain_english import explain_autopilot_proposal_layman
 from src.trading.autopilot_engine import (
     approve_proposal,
     run_autopilot_cycle,
@@ -245,11 +252,11 @@ def render_autopilot_tab(
             except Exception as exc:
                 st.error(f"Briefing failed: {exc}")
 
-    # --- Section 2: Live Intelligence Shields (VIX, Macro, Drift, Combined Multiplier) ---
+    # --- Section 2: Live Intelligence Shields (Plain-English) ---
     st.divider()
     section_title_fn(
-        "2. Live Market Intelligence Shields (Protecting Against Crashes, Fed Shocks & Model Drift)",
-        "Before taking any new trade, Autopilot automatically checks CBOE VIX stress, FOMC/CPI/NFP macro shock dates, breaking negative stock news, and TimesFM's own live accuracy ledger.",
+        "2. Automatic Safety Checks (In Plain English)",
+        "Before suggesting any trade, Autopilot checks 3 simple safety questions: Is the market panicking? Is there a big government/Fed news event today? And has the AI been accurate lately?",
     )
 
     last_res = st.session_state.get("ap_last_cycle")
@@ -277,91 +284,200 @@ def render_autopilot_tab(
     drf_col = "#10B981" if drift_rep.status in ("HEALTHY", "WARMING_UP") else "#EF4444"
     mul_col = "#10B981" if eff_mult >= 0.99 else ("#F59E0B" if eff_mult >= 0.60 else "#EF4444")
 
+    vix_plain = {
+        "CALM_BULL": "Calm & Sunny",
+        "NORMAL": "Normal Weather",
+        "ELEVATED_STRESS": "Nervous / Bumpy",
+        "CRISIS_MODE": "Storm / Panic!",
+    }.get(vix_rep.regime, vix_rep.regime)
+    mac_plain = {
+        "CLEAR": "Quiet News Day",
+        "CAUTION": "Big News Soon",
+        "HIGH_IMPACT": "Major Fed / News Day!",
+    }.get(macro_rep.status, macro_rep.status)
+    drf_plain = {
+        "WARMING_UP": "Still Learning",
+        "HEALTHY": "AI On Track",
+        "DRIFT_WARNING": "AI Needs Caution",
+    }.get(drift_rep.status, drift_rep.status)
+    pct_size = int(round(eff_mult * 100))
+
     with s1:
         st.markdown(
-            f"""<div class="exec-card" style="border-left-color:{vix_col}; min-height:155px;">
-              <div style="margin-bottom:6px;">{_badge(vix_rep.regime, vix_col)}</div>
-              <b>VIX & Yield Regime</b>
+            f"""<div class="exec-card" style="border-left-color:{vix_col}; min-height:160px;">
+              <div style="margin-bottom:6px;">{_badge(vix_plain, vix_col)}</div>
+              <b>Market Mood (Fear Meter)</b>
               <p style="font-size:0.83rem; color:#CBD5E1; margin-top:6px;">{html.escape(vix_rep.summary)}</p>
-              <div style="font-size:0.78rem; color:#94A3B8;">10Y Yield: {f'{vix_rep.tnx_yield_pct:.2f}%' if vix_rep.tnx_yield_pct else 'N/A'}</div>
+              <div style="font-size:0.78rem; color:#94A3B8;">US 10-Yr Interest Rate: {f'{vix_rep.tnx_yield_pct:.2f}%' if vix_rep.tnx_yield_pct else 'N/A'}</div>
             </div>""",
             unsafe_allow_html=True,
         )
     with s2:
         st.markdown(
-            f"""<div class="exec-card" style="border-left-color:{mac_col}; min-height:155px;">
-              <div style="margin-bottom:6px;">{_badge(macro_rep.status, mac_col)}</div>
-              <b>Macro Event Shield</b>
+            f"""<div class="exec-card" style="border-left-color:{mac_col}; min-height:160px;">
+              <div style="margin-bottom:6px;">{_badge(mac_plain, mac_col)}</div>
+              <b>Big Government / Fed Days</b>
               <p style="font-size:0.83rem; color:#CBD5E1; margin-top:6px;">{html.escape(macro_rep.summary)}</p>
             </div>""",
             unsafe_allow_html=True,
         )
     with s3:
         st.markdown(
-            f"""<div class="exec-card" style="border-left-color:{drf_col}; min-height:155px;">
-              <div style="margin-bottom:6px;">{_badge(drift_rep.status, drf_col)}</div>
-              <b>Model Drift Guard</b>
+            f"""<div class="exec-card" style="border-left-color:{drf_col}; min-height:160px;">
+              <div style="margin-bottom:6px;">{_badge(drf_plain, drf_col)}</div>
+              <b>AI Self-Check Report Card</b>
               <p style="font-size:0.83rem; color:#CBD5E1; margin-top:6px;">{html.escape(drift_rep.summary)}</p>
             </div>""",
             unsafe_allow_html=True,
         )
     with s4:
         st.markdown(
-            f"""<div class="exec-card" style="border-left-color:{mul_col}; min-height:155px;">
-              <div style="margin-bottom:6px;">{_badge(f'{eff_mult:.2f}× SIZE', mul_col)}</div>
-              <b>Active Risk Throttle</b>
-              <p style="font-size:0.83rem; color:#CBD5E1; margin-top:6px;">All new AI entries are automatically scaled by <b>{eff_mult:.2f}×</b> based on live volatility, macro shocks, and model health.</p>
+            f"""<div class="exec-card" style="border-left-color:{mul_col}; min-height:160px;">
+              <div style="margin-bottom:6px;">{_badge(f'{pct_size}% BET SIZE TODAY', mul_col)}</div>
+              <b>Today's Safety Throttle</b>
+              <p style="font-size:0.83rem; color:#CBD5E1; margin-top:6px;">Because of today's market mood & news events, the AI is investing at <b>{pct_size}%</b> of normal size to protect your money.</p>
             </div>""",
             unsafe_allow_html=True,
         )
 
-    # --- Section 3: Co-Pilot Approval Queue ---
+    # --- Section 3: Co-Pilot Approval Queue (100% Plain-English Cards!) ---
     st.divider()
     pending_df = store.list_proposals(status="PENDING")
     section_title_fn(
-        f"3. Co-Pilot Trade Approval Queue ({len(pending_df)} Pending)",
-        "In Co-Pilot mode, TimesFM queues filtered trades here with a plain-English explanation and news check. Review and tap Approve or Reject — nothing executes without your say-so.",
+        f"3. What Autopilot Wants to Invest In ({len(pending_df)} Waiting for Your OK)",
+        "Every suggested investment is translated into everyday English: what the company/fund actually is, how much money goes in, how much you could make, and how much you could lose if the safety brake triggers.",
     )
 
     if pending_df.empty:
-        st.info("No pending Co-Pilot proposals right now. Click **Run Autopilot Cycle Now (GPU)** above to scan live markets.")
+        st.info("No pending trades right now. Click **Run Autopilot Cycle Now (GPU)** above to see what the AI recommends today.")
     else:
-        qa1, qa2 = st.columns([1.4, 3.6])
-        all_lbl = "⚡ Approve All Pending (LIVE $)" if is_live else "Approve All Pending (Demo)"
+        def _md_b(text: str) -> str:
+            parts = html.escape(text).split("**")
+            return "".join(f"<b>{p}</b>" if i % 2 == 1 else p for i, p in enumerate(parts))
+
+        # Precompute layman breakdowns for summary banner + cards
+        layman_list: list[tuple[pd.Series, dict[str, object]]] = []
+        tot_buy_in = 0.0
+        tot_pot_gain = 0.0
+        tot_pot_loss = 0.0
+        for _, row in pending_df.iterrows():
+            sym = str(row["ticker"]).upper()
+            sl_val = float(row["stop_loss"]) if (row.get("stop_loss") is not None and pd.notna(row["stop_loss"])) else None
+            tp_val = float(row["take_profit"]) if (row.get("take_profit") is not None and pd.notna(row["take_profit"])) else None
+            exp = explain_autopilot_proposal_layman(
+                ticker=sym,
+                action=str(row["action"]),
+                notional_dollars=float(row["notional_dollars"]),
+                price=float(row["price"]),
+                stop_loss=sl_val,
+                take_profit=tp_val,
+                confluence_score=float(row["confluence_score"] or 0.0),
+                news_status=str(row["news_status"] or ""),
+                asset_full_name=asset_name(sym),
+                asset_plain_desc=asset_description(sym),
+                asset_category=asset_category(sym),
+            )
+            layman_list.append((row, exp))
+            if exp["is_buy"]:
+                tot_buy_in += float(row["notional_dollars"])
+                tot_pot_gain += float(exp["gain_dollars"])
+                tot_pot_loss += float(exp["loss_dollars"])
+
+        # Overall Plain-English Queue Summary Box
+        st.markdown(
+            f"""
+            <div style="background:#0A1B1A; border:1px solid rgba(16,185,129,0.45); border-radius:10px; padding:12px 16px; margin-bottom:12px;">
+              <div style="color:#34D399; font-weight:700; font-size:0.82rem; text-transform:uppercase; letter-spacing:0.04em; margin-bottom:4px;">
+                Big Picture — If You Approve All {len(layman_list)} Trade(s) Below
+              </div>
+              <div style="font-size:0.93rem; color:#F1F5F9;">
+                You would invest about <b>${tot_buy_in:,.0f}</b> total across <b>{len(layman_list)}</b> asset(s).
+                If everything reaches its goal, you could gain around <b style="color:#10B981;">+${tot_pot_gain:,.0f}</b>.
+                If everything goes wrong and hits its automatic safety brake (stop-loss), your loss is designed to stop near <b style="color:#EF4444;">-${tot_pot_loss:,.0f}</b>.
+              </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        qa1, qa2 = st.columns([1.6, 3.4])
+        all_lbl = "⚡ Approve All Pending (LIVE $)" if is_live else "✓ Approve All Pending (Demo Paper)"
         if qa1.button(all_lbl, type="primary", use_container_width=True, disabled=(is_live and not cfg.live_trading_armed), key="ap_approve_all"):
             msgs = []
             for pid in pending_df["id"].tolist():
                 msgs.append(approve_proposal(int(pid), cfg=cfg, store=store))
-            st.success(f"Executed {len(msgs)} approved paper trade(s)!")
+            st.success(f"Executed {len(msgs)} approved trade(s)!")
             st.rerun()
         if qa2.button("Dismiss / Clear Pending Queue", key="ap_cancel_all"):
             n_can = store.cancel_all_pending()
             st.info(f"Dismissed {n_can} pending proposal(s).")
             st.rerun()
 
-        for _, row in pending_df.iterrows():
+        for row, exp in layman_list:
             pid = int(row["id"])
-            sym = str(row["ticker"])
-            act = str(row["action"])
-            col_c = "#10B981" if act in ("BUY", "ADD") else "#F59E0B"
+            sym = str(row["ticker"]).upper()
+            act = str(row["action"]).upper()
+            notional = float(row["notional_dollars"])
+            is_buy = bool(exp["is_buy"])
+            col_c = "#10B981" if is_buy else "#F59E0B"
             links = asset_links(sym)
-            eli5_html = "".join(
-                f"<b>{p}</b>" if i % 2 == 1 else p
-                for i, p in enumerate(html.escape(str(row["eli5_summary"])).split("**"))
-            )
-            c_card, c_btns = st.columns([3.8, 1.2])
+            act_friendly = f"BUY {sym} ({asset_name(sym)})" if is_buy else f"SELL / TRIM {sym} ({asset_name(sym)})"
+
+            if is_buy:
+                boxes_html = f"""
+                <div style="display:grid; grid-template-columns: repeat(3, 1fr); gap:8px; margin:9px 0;">
+                  <div style="background:#0B1220; border:1px solid #1E293B; border-radius:8px; padding:8px 10px;">
+                    <div style="font-size:0.74rem; color:#94A3B8;">Money Going In</div>
+                    <div style="font-size:1.05rem; font-weight:800; color:#F8FAFC;">${notional:,.0f}</div>
+                    <div style="font-size:0.74rem; color:#94A3B8;">~{exp['shares']:.3f} shares @ ${float(row['price']):,.2f}</div>
+                  </div>
+                  <div style="background:#0A1B14; border:1px solid rgba(16,185,129,0.35); border-radius:8px; padding:8px 10px;">
+                    <div style="font-size:0.74rem; color:#6EE7B7;">Could Gain (If Right)</div>
+                    <div style="font-size:1.05rem; font-weight:800; color:#10B981;">+${float(exp['gain_dollars']):,.0f} (+{float(exp['gain_pct']):.1f}%)</div>
+                    <div style="font-size:0.74rem; color:#94A3B8;">Goal price: ${float(row['take_profit'] or 0):,.2f}</div>
+                  </div>
+                  <div style="background:#1B0D10; border:1px solid rgba(239,68,68,0.35); border-radius:8px; padding:8px 10px;">
+                    <div style="font-size:0.74rem; color:#FCA5A5;">Could Lose (Safety Brake)</div>
+                    <div style="font-size:1.05rem; font-weight:800; color:#EF4444;">-${float(exp['loss_dollars']):,.0f} (-{float(exp['loss_pct']):.1f}%)</div>
+                    <div style="font-size:0.74rem; color:#94A3B8;">Auto-stop price: ${float(row['stop_loss'] or 0):,.2f}</div>
+                  </div>
+                </div>
+                """
+            else:
+                boxes_html = f"""
+                <div style="background:#0B1220; border:1px solid #1E293B; border-radius:8px; padding:8px 10px; margin:9px 0; font-size:0.86rem;">
+                  <b>Moving ${notional:,.0f} back into safe cash</b> (reduces market risk).
+                </div>
+                """
+
+            c_card, c_btns = st.columns([3.85, 1.15])
             with c_card:
                 st.markdown(
-                    f"""<div class="exec-card" style="border-left-color:{col_c}; padding:11px 14px; margin-bottom:8px;">
-                      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
-                        <span>{_badge(f'{act} {sym}', col_c)} <b style="margin-left:6px;">${float(row['notional_dollars']):,.0f}</b> @ ${float(row['price']):,.2f} · Score <b>{float(row['confluence_score']):.0f}/100</b> · News: <b>{html.escape(str(row['news_status']))}</b></span>
-                        <span style="font-size:0.78rem; color:#94A3B8;">#{pid} · {html.escape(str(row['created_at']))} · <a href="{links['yahoo']}" target="_blank" style="color:#38BDF8;">Yahoo↗</a></span>
+                    f"""<div class="exec-card" style="border-left-color:{col_c}; padding:13px 16px; margin-bottom:10px;">
+                      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:6px;">
+                        <span>{_badge(act_friendly, col_c)}</span>
+                        <span style="font-size:0.78rem; color:#94A3B8;">
+                          #{pid} · {html.escape(str(row['created_at']))} ·
+                          <a href="{links['yahoo']}" target="_blank" style="color:#38BDF8; text-decoration:none;">Yahoo ↗</a> ·
+                          <a href="{links['google']}" target="_blank" style="color:#38BDF8; text-decoration:none;">Google ↗</a> ·
+                          <a href="{links['tradingview']}" target="_blank" style="color:#10B981; text-decoration:none;">Chart ↗</a>
+                        </span>
                       </div>
-                      <p style="font-size:0.86rem; color:#E2E8F0; margin:7px 0 0 0;">{eli5_html}</p>
+                      <div style="background:#0F172A; border-left:3px solid #38BDF8; padding:7px 10px; border-radius:6px; font-size:0.84rem; color:#E2E8F0; margin-bottom:6px;">
+                        <b>What is {html.escape(sym)}?</b> {html.escape(str(exp['what_it_is']))}
+                      </div>
+                      {boxes_html}
+                      <ul style="font-size:0.84rem; color:#CBD5E1; margin:4px 0 0 18px; line-height:1.5;">
+                        <li><b>Why the AI picked it:</b> {_md_b(str(exp['why_plain']))}</li>
+                        <li><b>What could go right:</b> {_md_b(str(exp['outcome_plain']))}</li>
+                        <li><b>What could go wrong (Risk):</b> {_md_b(str(exp['risk_plain']))}</li>
+                        <li><b>How bumpy is it?</b> {html.escape(str(exp['bumpiness']))} · {html.escape(str(exp['news_plain']))}</li>
+                      </ul>
                     </div>""",
                     unsafe_allow_html=True,
                 )
             with c_btns:
+                st.write("")
                 st.write("")
                 approve_lbl = "⚡ Approve LIVE $" if is_live else "✓ Approve (Demo)"
                 approve_disabled = is_live and (not cfg.live_trading_armed)
@@ -372,7 +488,7 @@ def render_autopilot_tab(
                         st.rerun()
                     except Exception as exc:
                         st.error(f"Approval failed: {exc}")
-                if st.button("✕ Reject", use_container_width=True, key=f"ap_no_{pid}"):
+                if st.button("✕ Skip / Reject", use_container_width=True, key=f"ap_no_{pid}"):
                     store.mark_proposal(pid, "REJECTED")
                     store.log_event("DECISION", f"User rejected proposal #{pid} ({act} {sym}).", severity="INFO")
                     st.rerun()
