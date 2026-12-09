@@ -506,7 +506,7 @@ def render_options_tab(
     )
     st.plotly_chart(_iv_smile_chart(snap.calls, snap.puts, snap.spot_price, ticker, exp_choice), use_container_width=True)
 
-    chain_cols = ["strike", "lastPrice", "bid", "ask", "mid", "volume", "openInterest", "impliedVolatility", "inTheMoney"]
+    chain_cols = ["strike", "lastPrice", "bid", "ask", "mid", "volume", "openInterest", "iv_pct", "inTheMoney"]
     opt_col_cfg = {
         "strike": st.column_config.NumberColumn("Strike ($)", format="$%.2f", help="Contract exercise price."),
         "lastPrice": st.column_config.NumberColumn("Last ($)", format="$%.2f", help="Last traded option price."),
@@ -515,7 +515,7 @@ def render_options_tab(
         "mid": st.column_config.NumberColumn("Mid ($)", format="$%.2f", help="Average of Bid and Ask (fair estimate for fills)."),
         "volume": st.column_config.NumberColumn("Volume", help="Number of contracts traded today."),
         "openInterest": st.column_config.NumberColumn("Open Interest", help="Total active open contracts (higher = more liquid)."),
-        "impliedVolatility": st.column_config.NumberColumn("IV", format="%.2%", help="Market-implied annualized volatility for this specific strike."),
+        "iv_pct": st.column_config.NumberColumn("IV (%)", format="%.1f%%", help="Market-implied annualized volatility for this specific strike."),
         "inTheMoney": st.column_config.CheckboxColumn("ITM", help="Checked if the option currently has intrinsic value."),
     }
 
@@ -523,12 +523,14 @@ def render_options_tab(
     lo_b, hi_b = snap.spot_price * 0.90, snap.spot_price * 1.10
     with c_left:
         st.markdown("**Live Calls (Near Spot ±10%)**")
-        c_view = snap.calls[(snap.calls["strike"] >= lo_b) & (snap.calls["strike"] <= hi_b)][chain_cols]
-        st.dataframe(c_view, use_container_width=True, hide_index=True, column_config=opt_col_cfg)
+        c_view = snap.calls[(snap.calls["strike"] >= lo_b) & (snap.calls["strike"] <= hi_b)].copy()
+        c_view["iv_pct"] = c_view["impliedVolatility"].fillna(0.0) * 100.0
+        st.dataframe(c_view[chain_cols], use_container_width=True, hide_index=True, column_config=opt_col_cfg)
     with c_right:
         st.markdown("**Live Puts (Near Spot ±10%)**")
-        p_view = snap.puts[(snap.puts["strike"] >= lo_b) & (snap.puts["strike"] <= hi_b)][chain_cols]
-        st.dataframe(p_view, use_container_width=True, hide_index=True, column_config=opt_col_cfg)
+        p_view = snap.puts[(snap.puts["strike"] >= lo_b) & (snap.puts["strike"] <= hi_b)].copy()
+        p_view["iv_pct"] = p_view["impliedVolatility"].fillna(0.0) * 100.0
+        st.dataframe(p_view[chain_cols], use_container_width=True, hide_index=True, column_config=opt_col_cfg)
 
 
 def render_futures_tab(
@@ -634,8 +636,8 @@ def render_futures_tab(
         f_cfg.update(
             {
                 "Contract Unit": st.column_config.Column("Contract Unit", help="Underlying size controlled by 1 standard futures contract."),
-                "1-Contract Notional ($)": st.column_config.NumberColumn("1-Contract Notional ($)", format="$%,.0f", help="Total underlying market value controlled by 1 standard contract (Price × Multiplier)."),
-                "Daily $ Swing / Contract": st.column_config.NumberColumn("Daily $ Swing / Contract", format="$%,.0f", help="Typical 1-day profit or loss in dollars on 1 standard contract (1 standard deviation move)."),
+                "1-Contract Notional ($)": st.column_config.NumberColumn("1-Contract Notional ($)", format="$%.0f", help="Total underlying market value controlled by 1 standard contract (Price × Multiplier)."),
+                "Daily $ Swing / Contract": st.column_config.NumberColumn("Daily $ Swing / Contract", format="$%.0f", help="Typical 1-day profit or loss in dollars on 1 standard contract (1 standard deviation move)."),
             }
         )
         st.dataframe(
