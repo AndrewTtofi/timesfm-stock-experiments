@@ -50,6 +50,7 @@ from app.derivatives_ui import render_futures_tab, render_options_tab
 from app.experiments_ui import render_experiments_tab
 from app.planner_ui import render_investment_planner_tab
 from app.query_engine import answer_market_question
+from src.trading.autopilot_state import load_autopilot_config
 from src.trading.experiments_log import ExperimentsLog
 from src.trading.session_store import (
     delete_persisted_keys,
@@ -398,11 +399,23 @@ def render_header() -> bool:
     st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
     gpu_text = f"GPU: {torch.cuda.get_device_name(0)}" if torch.cuda.is_available() else "CPU Mode"
     mkt_text, mkt_cls = us_market_status()
+    ap_cfg = load_autopilot_config()
+    is_live_acct = ap_cfg.account_mode.upper() == "LIVE"
+    acct_pill_text = (
+        "LIVE ACCOUNT · ARMED (REAL $)" if (is_live_acct and ap_cfg.live_trading_armed)
+        else ("LIVE ACCOUNT · DISARMED (Read-Only)" if is_live_acct else "DEMO ACCOUNT (Paper · Virtual $)")
+    )
+    acct_pill_style = (
+        "border-color: rgba(239,68,68,0.85); color: #FCA5A5; background: #2A0F14;"
+        if is_live_acct
+        else "border-color: rgba(56,189,248,0.55); color: #38BDF8;"
+    )
 
     gpu_tip = "TimesFM 2.5 runs locally inside Docker on your NVIDIA GPU with zero cloud API fees and full privacy."
     mkt_tip = "Regular US stock trading is 9:30 AM – 4:00 PM New York time (Mon–Fri). Crypto like BTC-USD updates 24/7."
+    acct_tip = "Switch between DEMO (Virtual Paper Money) and LIVE (Real Brokerage API) inside the Autopilot tab."
 
-    c1, c2 = st.columns([2.5, 2.1])
+    c1, c2 = st.columns([2.2, 2.5])
     with c1:
         st.markdown(
             f"## TimesFM Market Intelligence {info_icon_html('Hover over any (i) icon across this dashboard for a plain-English explanation of what each metric, chart, or control does.', open_down=True)}",
@@ -415,12 +428,21 @@ def render_header() -> bool:
         st.markdown(
             f"""
             <div style="text-align:right; padding-top:14px;">
+              <span class="pill" style="{acct_pill_style}">● {acct_pill_text}{info_icon_html(acct_tip, align_right=True, open_down=True)}</span>
               <span class="pill pill-green">● {gpu_text}{info_icon_html(gpu_tip, align_right=True, open_down=True)}</span>
               <span class="pill {mkt_cls}">● {mkt_text}{info_icon_html(mkt_tip, align_right=True, open_down=True)}</span>
             </div>
             """,
             unsafe_allow_html=True,
         )
+
+    if is_live_acct:
+        arm_msg = (
+            f"**ARMED** (Cap: `${ap_cfg.max_live_order_dollars:,.0f}`/order · `${ap_cfg.max_live_daily_dollars:,.0f}`/day · 1-Click Co-Pilot Approval Required)"
+            if ap_cfg.live_trading_armed
+            else "**DISARMED (Read-Only Safe Mode)** — go to **Autopilot** to arm or switch back to DEMO."
+        )
+        st.error(f"🔴 **LIVE REAL-MONEY ACCOUNT SELECTED** — Status: {arm_msg}")
 
     bar1, bar2 = st.columns([3.8, 1.2])
     with bar1:

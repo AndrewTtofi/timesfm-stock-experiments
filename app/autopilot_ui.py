@@ -21,6 +21,7 @@ from src.trading.autopilot_state import (
     save_autopilot_config,
 )
 from src.trading.broker_bridge import (
+    get_alpaca_account_info,
     get_broker_connectivity_status,
     load_broker_keys,
     save_broker_keys,
@@ -66,17 +67,127 @@ def render_autopilot_tab(
             st.success("Kill-Switch unlocked! Choose CO-PILOT or FULL-AUTO PAPER below when ready.")
             st.rerun()
 
+    # --- Section 0: DEMO vs LIVE Account Switcher ---
+    section_title_fn(
+        "0. Active Trading Account: DEMO (Paper Trading) vs. LIVE (Real Brokerage Money)",
+        "Switch between your risk-free DEMO paper account and your real-money LIVE brokerage account. DEMO and LIVE use completely separate API keys, separate endpoints, and LIVE enforces a 4-lock safety guard (must type 'ENABLE LIVE', hard per-order & daily dollar caps, and 1-click Co-Pilot approval required).",
+    )
+    acct_choices = {
+        "DEMO": "🔵 DEMO Account (Paper Trading · Virtual Money · 100% Safe)",
+        "LIVE": "🔴 LIVE Account (Real Brokerage API · Actual Money)",
+    }
+    rev_acct = {v: k for k, v in acct_choices.items()}
+    is_live = cfg.account_mode.upper() == "LIVE"
+
+    ac1, ac2 = st.columns([2.2, 1.4])
+    with ac1:
+        picked_acct_lbl = st.radio(
+            "Select Active Account",
+            list(acct_choices.values()),
+            index=1 if is_live else 0,
+            horizontal=True,
+            key="ap_account_mode_radio",
+        )
+        new_acct = rev_acct[picked_acct_lbl]
+        if new_acct != cfg.account_mode.upper():
+            cfg.account_mode = new_acct
+            if new_acct == "LIVE":
+                # Safety lock: switching to LIVE always forces CO_PILOT and starts DISARMED!
+                cfg.mode = "CO_PILOT"
+                cfg.live_trading_armed = False
+            save_autopilot_config(cfg)
+            store.log_event("ACCOUNT_MODE", f"Switched active trading account to {new_acct}.", severity="WARNING" if new_acct == "LIVE" else "INFO")
+            st.rerun()
+    with ac2:
+        if is_live:
+            spent_today = store.get_today_live_notional()
+            st.metric(
+                "LIVE Spend Today vs. Daily Cap",
+                f"${spent_today:,.0f} / ${cfg.max_live_daily_dollars:,.0f}",
+                "ARMED" if cfg.live_trading_armed else "DISARMED (Read-Only)",
+                help="Hard daily spend ceiling across all LIVE orders submitted today.",
+            )
+        else:
+            st.metric(
+                "Active Account Safety",
+                "DEMO · Virtual $",
+                "Zero Real Cash Risk",
+                help="All trades in DEMO mode stay inside your Local SQLite Paper Book or Alpaca Paper server.",
+            )
+
+    # Show Live Account Arming Panel & Real Balance Preview when LIVE is selected
+    if is_live:
+        lv_l, lv_r = st.columns([1.4, 1.2])
+        with lv_l:
+            st.markdown(
+                f"""<div class="exec-card" style="border-left-color:#EF4444; background:#1B0E12;">
+                  <h4 style="color:#FCA5A5; margin-bottom:4px;">LIVE Real-Money Safety Lock ({'ARMED' if cfg.live_trading_armed else 'DISARMED — Safe Read-Only'})</h4>
+                  <p style="font-size:0.84rem; color:#FECACA; margin-bottom:6px;">
+                    In LIVE mode, unattended Full-Auto is <b>disabled</b> (every order requires your 1-click approval),
+                    single orders are capped at <b>${cfg.max_live_order_dollars:,.0f}</b>, and daily spend is capped at <b>${cfg.max_live_daily_dollars:,.0f}</b>.
+                  </p>
+                </div>""",
+                unsafe_allow_html=True,
+            )
+            lc1, lc2 = st.columns(2)
+            new_ord_cap = lc1.number_input("Max Single LIVE Order ($)", min_value=10, max_value=50_000, value=int(cfg.max_live_order_dollars), step=50, key="ap_live_ord_cap")
+            new_day_cap = lc2.number_input("Max Daily LIVE Spend ($)", min_value=50, max_value=200_000, value=int(cfg.max_live_daily_dollars), step=100, key="ap_live_day_cap")
+            if new_ord_cap != cfg.max_live_order_dollars or new_day_cap != cfg.max_live_daily_dollars:
+                cfg.max_live_order_dollars = float(new_ord_cap)
+                cfg.max_live_daily_dollars = float(new_day_cap)
+                save_autopilot_config(cfg)
+
+            if not cfg.live_trading_armed:
+                arm_phrase = st.text_input(
+                    "Type ENABLE LIVE to arm real-money order approvals",
+                    value="",
+                    placeholder="ENABLE LIVE",
+                    key="ap_arm_phrase",
+                )
+                if st.button("Arm LIVE Trading (Co-Pilot Only)", type="primary", disabled=(arm_phrase.strip() != "ENABLE LIVE"), key="ap_arm_btn"):
+                    cfg.live_trading_armed = True
+                    cfg.mode = "CO_PILOT"
+                    save_autopilot_config(cfg)
+                    store.log_event("LIVE_ARM", f"LIVE trading ARMED by user (caps: ${cfg.max_live_order_dollars:,.0f}/order, ${cfg.max_live_daily_dollars:,.0f}/day).", severity="WARNING")
+                    st.rerun()
+            else:
+                if st.button("Disarm LIVE Trading (Back to Read-Only Safe Mode)", use_container_width=True, key="ap_disarm_btn"):
+                    cfg.live_trading_armed = False
+                    save_autopilot_config(cfg)
+                    store.log_event("LIVE_ARM", "LIVE trading disarmed by user.", severity="INFO")
+                    st.rerun()
+
+        with lv_r:
+            st.markdown("**Connected LIVE Brokerage Account (Read-Only Snapshot)**")
+            try:
+                live_info = get_alpaca_account_info("LIVE")
+                bm1, bm2 = st.columns(2)
+                bm1.metric("LIVE Equity", f"${live_info['equity']:,.2f}", f"{live_info['day_pnl_pct']:+.2f}% today")
+                bm2.metric("LIVE Buying Power", f"${live_info['buying_power']:,.2f}", f"Cash ${live_info['cash']:,.2f}")
+                st.caption(f"Account `{live_info['account_number']}` · Status: `{live_info['status']}` · Open Positions: `{live_info['positions_count']}`")
+            except Exception as exc:
+                st.warning(f"LIVE API not connected yet: {exc}")
+
+    st.divider()
+
     # --- Section 1: Master Control Bar & Instant Run ---
     section_title_fn(
         "1. Autopilot Mode & Master Controls",
-        "PAUSED = monitors nothing automatically; CO-PILOT = scans markets, manages trailing stops & Options 50%/21-DTE exits, and queues new trades for your 1-click Approve/Reject; FULL-AUTO PAPER = executes new paper trades automatically inside your hard guardrails.",
+        "PAUSED = monitors nothing automatically; CO-PILOT = scans markets, manages trailing stops & Options 50%/21-DTE exits, and queues new trades for your 1-click Approve/Reject; FULL-AUTO PAPER = executes new paper trades automatically inside your hard guardrails (DEMO only).",
     )
 
-    mode_labels = {
-        "PAUSED": "PAUSED (Manual Only)",
-        "CO_PILOT": "CO-PILOT (Queue for 1-Click Approval · Recommended)",
-        "FULL_AUTO_PAPER": "FULL-AUTO PAPER (Hands-Free Inside Guardrails)",
-    }
+    mode_labels = (
+        {
+            "PAUSED": "PAUSED (Manual Only)",
+            "CO_PILOT": "CO-PILOT (Required for LIVE Real Money)",
+        }
+        if is_live
+        else {
+            "PAUSED": "PAUSED (Manual Only)",
+            "CO_PILOT": "CO-PILOT (Queue for 1-Click Approval · Recommended)",
+            "FULL_AUTO_PAPER": "FULL-AUTO PAPER (Hands-Free Inside Guardrails)",
+        }
+    )
     rev_modes = {v: k for k, v in mode_labels.items()}
 
     m1, m2, m3 = st.columns([2.2, 1.3, 1.3])
@@ -216,7 +327,8 @@ def render_autopilot_tab(
         st.info("No pending Co-Pilot proposals right now. Click **Run Autopilot Cycle Now (GPU)** above to scan live markets.")
     else:
         qa1, qa2 = st.columns([1.4, 3.6])
-        if qa1.button("Approve All Pending", type="primary", use_container_width=True, key="ap_approve_all"):
+        all_lbl = "⚡ Approve All Pending (LIVE $)" if is_live else "Approve All Pending (Demo)"
+        if qa1.button(all_lbl, type="primary", use_container_width=True, disabled=(is_live and not cfg.live_trading_armed), key="ap_approve_all"):
             msgs = []
             for pid in pending_df["id"].tolist():
                 msgs.append(approve_proposal(int(pid), cfg=cfg, store=store))
@@ -251,7 +363,9 @@ def render_autopilot_tab(
                 )
             with c_btns:
                 st.write("")
-                if st.button("✓ Approve", type="primary", use_container_width=True, key=f"ap_ok_{pid}"):
+                approve_lbl = "⚡ Approve LIVE $" if is_live else "✓ Approve (Demo)"
+                approve_disabled = is_live and (not cfg.live_trading_armed)
+                if st.button(approve_lbl, type="primary", use_container_width=True, disabled=approve_disabled, key=f"ap_ok_{pid}"):
                     try:
                         m = approve_proposal(pid, cfg=cfg, store=store)
                         st.success(m)
@@ -351,10 +465,10 @@ def render_autopilot_tab(
 
         st.divider()
         section_title_fn(
-            "Real-Time Data & Broker Bridges",
-            "Works out of the box with zero keys (Yahoo + Local Paper). Add optional free Alpaca Paper / Finnhub / IBKR Gateway keys below for sub-second streaming quotes & real broker paper execution.",
+            f"Broker & Real-Time Data Bridges ({cfg.account_mode.upper()} Account)",
+            "DEMO and LIVE API keys are stored in completely separate fields inside gitignored data/broker_keys.json (never pushed to GitHub).",
         )
-        for card in get_broker_connectivity_status():
+        for card in get_broker_connectivity_status(account_mode=cfg.account_mode):
             c_col = "#10B981" if card["status"] in ("CONNECTED", "CONFIGURED") else ("#94A3B8" if card["status"] == "NOT CONFIGURED" else "#EF4444")
             st.markdown(
                 f'<div style="background:#0B1220; border:1px solid #1E293B; border-left:3px solid {c_col}; border-radius:8px; padding:8px 11px; margin-bottom:6px; font-size:0.82rem;">'
@@ -363,16 +477,40 @@ def render_autopilot_tab(
                 unsafe_allow_html=True,
             )
 
-        with st.expander("Configure Optional Broker / Real-Time API Keys (Saved Locally Only)"):
+        with st.expander("Connect DEMO & LIVE Broker API Keys (Saved Locally Only — Gitignored)", expanded=is_live):
             cur_k = load_broker_keys()
-            k_alp_id = st.text_input("Alpaca Paper API Key", value=cur_k["alpaca_api_key"], type="password", key="bk_alp_id")
-            k_alp_sec = st.text_input("Alpaca Paper Secret Key", value=cur_k["alpaca_secret_key"], type="password", key="bk_alp_sec")
+            st.markdown("**🔵 DEMO / Paper Trading Keys (Virtual Money)**")
+            k_demo_id = st.text_input("Alpaca DEMO (Paper) API Key", value=cur_k["alpaca_demo_api_key"], type="password", key="bk_demo_id")
+            k_demo_sec = st.text_input("Alpaca DEMO (Paper) Secret Key", value=cur_k["alpaca_demo_secret_key"], type="password", key="bk_demo_sec")
+            k_ibkr_demo = st.text_input("IBKR Paper Gateway URL (optional)", value=cur_k["ibkr_demo_gateway_url"], placeholder="https://host.docker.internal:5000", key="bk_ibkr_demo")
+
+            st.markdown("**🔴 LIVE / Real-Money Keys (Actual Brokerage Account)**")
+            k_live_id = st.text_input("Alpaca LIVE API Key (Real $)", value=cur_k["alpaca_live_api_key"], type="password", key="bk_live_id")
+            k_live_sec = st.text_input("Alpaca LIVE Secret Key (Real $)", value=cur_k["alpaca_live_secret_key"], type="password", key="bk_live_sec")
+            k_ibkr_live = st.text_input("IBKR LIVE Gateway URL (optional)", value=cur_k["ibkr_live_gateway_url"], placeholder="https://host.docker.internal:5001", key="bk_ibkr_live")
+
+            st.markdown("**📡 Shared Read-Only Real-Time Quote Feed**")
             k_finn = st.text_input("Finnhub Real-Time API Key (Free Tier)", value=cur_k["finnhub_api_key"], type="password", key="bk_finn")
-            k_ibkr = st.text_input("IBKR Client Portal Gateway URL", value=cur_k["ibkr_gateway_url"], placeholder="https://host.docker.internal:5000", key="bk_ibkr")
-            if st.button("Save Broker & Data Keys Locally", use_container_width=True, key="bk_save"):
-                save_broker_keys(k_alp_id, k_alp_sec, k_finn, k_ibkr)
-                st.success("Saved locally in gitignored data/broker_keys.json!")
+
+            kb1, kb2 = st.columns(2)
+            if kb1.button("Save All Keys Locally", type="primary", use_container_width=True, key="bk_save"):
+                save_broker_keys(
+                    alpaca_demo_api_key=k_demo_id,
+                    alpaca_demo_secret_key=k_demo_sec,
+                    alpaca_live_api_key=k_live_id,
+                    alpaca_live_secret_key=k_live_sec,
+                    finnhub_api_key=k_finn,
+                    ibkr_demo_gateway_url=k_ibkr_demo,
+                    ibkr_live_gateway_url=k_ibkr_live,
+                )
+                st.success("Saved DEMO & LIVE keys locally in gitignored data/broker_keys.json!")
                 st.rerun()
+            if kb2.button("Test Active Connection", use_container_width=True, key="bk_test"):
+                try:
+                    info = get_alpaca_account_info(cfg.account_mode)
+                    st.success(f"Connected to Alpaca {cfg.account_mode}! Equity: ${info['equity']:,.2f} · Cash: ${info['cash']:,.2f}")
+                except Exception as exc:
+                    st.error(f"Connection test failed: {exc}")
 
     # --- Section 6: Permanent Autopilot Activity & Audit Log ---
     st.divider()

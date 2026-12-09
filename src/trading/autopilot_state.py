@@ -16,6 +16,10 @@ DEFAULT_AUTOPILOT_DB = Path("data/autopilot_state.db")
 
 @dataclass
 class AutopilotConfig:
+    account_mode: str = "DEMO"  # "DEMO" (Paper / Virtual) | "LIVE" (Real Brokerage Money)
+    live_trading_armed: bool = False  # Must explicitly type 'ENABLE LIVE' to arm real orders
+    max_live_order_dollars: float = 250.0  # Hard per-order cap for LIVE real-money orders
+    max_live_daily_dollars: float = 1_000.0  # Hard daily spend cap for LIVE real-money orders
     mode: str = "CO_PILOT"  # "PAUSED" | "CO_PILOT" | "FULL_AUTO_PAPER"
     kill_switch_active: bool = False
     kill_switch_reason: str = ""
@@ -109,6 +113,16 @@ class AutopilotStore:
                     severity TEXT NOT NULL,
                     category TEXT NOT NULL,
                     message TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS live_order_ledger (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    trade_date TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    account_mode TEXT NOT NULL,
+                    ticker TEXT NOT NULL,
+                    side TEXT NOT NULL,
+                    notional_dollars REAL NOT NULL,
+                    broker_order_id TEXT
                 );
                 """
             )
@@ -207,3 +221,40 @@ class AutopilotStore:
                 (now,),
             )
             return int(cur.rowcount)
+
+    def record_broker_execution(
+        self,
+        account_mode: str,
+        ticker: str,
+        side: str,
+        notional_dollars: float,
+        broker_order_id: str = "",
+    ) -> int:
+        now_dt = datetime.now(timezone.utc)
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO live_order_ledger (
+                    trade_date, timestamp, account_mode, ticker, side, notional_dollars, broker_order_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now_dt.strftime("%Y-%m-%d"),
+                    now_dt.strftime("%Y-%m-%d %H:%M:%S UTC"),
+                    account_mode.upper(),
+                    ticker.strip().upper(),
+                    side.upper(),
+                    float(notional_dollars),
+                    broker_order_id,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def get_today_live_notional(self) -> float:
+        today_s = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(notional_dollars), 0.0) AS total FROM live_order_ledger WHERE trade_date = ? AND account_mode = 'LIVE'",
+                (today_s,),
+            ).fetchone()
+        return float(row["total"]) if row else 0.0

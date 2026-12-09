@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 import requests
 
@@ -10,11 +11,12 @@ from src.trading.live_tracker import fetch_latest_price_safe
 
 DEFAULT_BROKER_KEYS_PATH = Path("data/broker_keys.json")
 ALPACA_PAPER_URL = "https://paper-api.alpaca.markets/v2"
+ALPACA_LIVE_URL = "https://api.alpaca.markets/v2"
 ALPACA_DATA_URL = "https://data.alpaca.markets/v2"
 
 
 def load_broker_keys(path: str | Path = DEFAULT_BROKER_KEYS_PATH) -> dict[str, str]:
-    """Load optional broker/data API keys from local gitignored JSON or env vars."""
+    """Load strictly separated DEMO (Paper) and LIVE (Real Money) broker keys from local gitignored JSON or env."""
     stored: dict[str, str] = {}
     p = Path(path)
     if p.exists():
@@ -24,38 +26,97 @@ def load_broker_keys(path: str | Path = DEFAULT_BROKER_KEYS_PATH) -> dict[str, s
                 stored = {str(k): str(v) for k, v in raw.items()}
         except Exception:
             pass
+
+    # Backward compatible: legacy alpaca_api_key maps strictly to DEMO (never LIVE!)
+    demo_key = (
+        stored.get("alpaca_demo_api_key")
+        or stored.get("alpaca_api_key")
+        or os.getenv("ALPACA_DEMO_API_KEY")
+        or os.getenv("ALPACA_API_KEY", "")
+    ).strip()
+    demo_sec = (
+        stored.get("alpaca_demo_secret_key")
+        or stored.get("alpaca_secret_key")
+        or os.getenv("ALPACA_DEMO_SECRET_KEY")
+        or os.getenv("ALPACA_SECRET_KEY", "")
+    ).strip()
+
+    live_key = (stored.get("alpaca_live_api_key") or os.getenv("ALPACA_LIVE_API_KEY", "")).strip()
+    live_sec = (stored.get("alpaca_live_secret_key") or os.getenv("ALPACA_LIVE_SECRET_KEY", "")).strip()
+
     return {
-        "alpaca_api_key": (stored.get("alpaca_api_key") or os.getenv("ALPACA_API_KEY", "")).strip(),
-        "alpaca_secret_key": (stored.get("alpaca_secret_key") or os.getenv("ALPACA_SECRET_KEY", "")).strip(),
+        "alpaca_demo_api_key": demo_key,
+        "alpaca_demo_secret_key": demo_sec,
+        "alpaca_live_api_key": live_key,
+        "alpaca_live_secret_key": live_sec,
         "finnhub_api_key": (stored.get("finnhub_api_key") or os.getenv("FINNHUB_API_KEY", "")).strip(),
-        "ibkr_gateway_url": (stored.get("ibkr_gateway_url") or os.getenv("IBKR_GATEWAY_URL", "")).strip(),
+        "ibkr_demo_gateway_url": (
+            stored.get("ibkr_demo_gateway_url")
+            or stored.get("ibkr_gateway_url")
+            or os.getenv("IBKR_DEMO_GATEWAY_URL")
+            or os.getenv("IBKR_GATEWAY_URL", "")
+        ).strip(),
+        "ibkr_live_gateway_url": (
+            stored.get("ibkr_live_gateway_url") or os.getenv("IBKR_LIVE_GATEWAY_URL", "")
+        ).strip(),
     }
 
 
 def save_broker_keys(
-    alpaca_api_key: str,
-    alpaca_secret_key: str,
-    finnhub_api_key: str,
-    ibkr_gateway_url: str,
+    alpaca_demo_api_key: str = "",
+    alpaca_demo_secret_key: str = "",
+    alpaca_live_api_key: str = "",
+    alpaca_live_secret_key: str = "",
+    finnhub_api_key: str = "",
+    ibkr_demo_gateway_url: str = "",
+    ibkr_live_gateway_url: str = "",
     path: str | Path = DEFAULT_BROKER_KEYS_PATH,
 ) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     payload = {
-        "alpaca_api_key": alpaca_api_key.strip(),
-        "alpaca_secret_key": alpaca_secret_key.strip(),
+        "alpaca_demo_api_key": alpaca_demo_api_key.strip(),
+        "alpaca_demo_secret_key": alpaca_demo_secret_key.strip(),
+        "alpaca_live_api_key": alpaca_live_api_key.strip(),
+        "alpaca_live_secret_key": alpaca_live_secret_key.strip(),
         "finnhub_api_key": finnhub_api_key.strip(),
-        "ibkr_gateway_url": ibkr_gateway_url.strip(),
+        "ibkr_demo_gateway_url": ibkr_demo_gateway_url.strip(),
+        "ibkr_live_gateway_url": ibkr_live_gateway_url.strip(),
     }
-    p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(tmp, p)
 
 
-def fetch_realtime_quote(symbol: str, fallback: float = 0.0) -> tuple[float, str]:
-    """Fetch freshest quote using Finnhub -> Alpaca IEX -> Yahoo Finance cascade."""
+def _alpaca_endpoint_and_headers(
+    account_mode: str,
+    keys_path: str | Path = DEFAULT_BROKER_KEYS_PATH,
+) -> tuple[str, dict[str, str]]:
+    mode_u = account_mode.strip().upper()
+    keys = load_broker_keys(keys_path)
+    if mode_u == "LIVE":
+        k, s = keys["alpaca_live_api_key"], keys["alpaca_live_secret_key"]
+        if not k or not s:
+            raise RuntimeError("Alpaca LIVE API keys are not configured. Enter your Live keys in Autopilot → Account Setup.")
+        return ALPACA_LIVE_URL, {"APCA-API-KEY-ID": k, "APCA-API-SECRET-KEY": s}
+    if mode_u == "DEMO":
+        k, s = keys["alpaca_demo_api_key"], keys["alpaca_demo_secret_key"]
+        if not k or not s:
+            raise RuntimeError("Alpaca DEMO (Paper) API keys are not configured.")
+        return ALPACA_PAPER_URL, {"APCA-API-KEY-ID": k, "APCA-API-SECRET-KEY": s}
+    raise ValueError(f"Invalid account_mode={account_mode!r}; expected 'DEMO' or 'LIVE'.")
+
+
+def fetch_realtime_quote(
+    symbol: str,
+    fallback: float = 0.0,
+    keys_path: str | Path = DEFAULT_BROKER_KEYS_PATH,
+) -> tuple[float, str]:
+    """Fetch freshest quote using Finnhub -> Alpaca IEX (Demo or Live key) -> Yahoo Finance cascade."""
     sym = symbol.strip().upper()
-    keys = load_broker_keys()
+    keys = load_broker_keys(keys_path)
 
-    # 1. Finnhub real-time US quote (if configured and equity/ETF symbol)
+    # 1. Finnhub real-time US quote
     if keys["finnhub_api_key"] and "=" not in sym and "-" not in sym:
         try:
             r = requests.get(
@@ -70,15 +131,14 @@ def fetch_realtime_quote(symbol: str, fallback: float = 0.0) -> tuple[float, str
         except Exception:
             pass
 
-    # 2. Alpaca IEX real-time latest trade (if configured)
-    if keys["alpaca_api_key"] and keys["alpaca_secret_key"] and "=" not in sym and "-" not in sym:
+    # 2. Alpaca IEX real-time latest trade (read-only market data; prefers demo key, falls back to live key)
+    alp_k = keys["alpaca_demo_api_key"] or keys["alpaca_live_api_key"]
+    alp_s = keys["alpaca_demo_secret_key"] or keys["alpaca_live_secret_key"]
+    if alp_k and alp_s and "=" not in sym and "-" not in sym:
         try:
             r = requests.get(
                 f"{ALPACA_DATA_URL}/stocks/{sym}/trades/latest",
-                headers={
-                    "APCA-API-KEY-ID": keys["alpaca_api_key"],
-                    "APCA-API-SECRET-KEY": keys["alpaca_secret_key"],
-                },
+                headers={"APCA-API-KEY-ID": alp_k, "APCA-API-SECRET-KEY": alp_s},
                 timeout=5,
             )
             if r.ok:
@@ -92,23 +152,50 @@ def fetch_realtime_quote(symbol: str, fallback: float = 0.0) -> tuple[float, str
     return fetch_latest_price_safe(sym, fallback=fallback), "Yahoo Finance"
 
 
-def submit_alpaca_paper_bracket_order(
+def get_alpaca_account_info(
+    account_mode: str = "DEMO",
+    keys_path: str | Path = DEFAULT_BROKER_KEYS_PATH,
+) -> dict[str, Any]:
+    """Read-only fetch of Alpaca DEMO or LIVE account balances & open positions."""
+    base_url, headers = _alpaca_endpoint_and_headers(account_mode, keys_path)
+    acc_r = requests.get(f"{base_url}/account", headers=headers, timeout=8)
+    if not acc_r.ok:
+        raise RuntimeError(f"Alpaca {account_mode} account check failed ({acc_r.status_code}): {acc_r.text[:200]}")
+    acc = acc_r.json()
+    pos_r = requests.get(f"{base_url}/positions", headers=headers, timeout=8)
+    positions = pos_r.json() if pos_r.ok and isinstance(pos_r.json(), list) else []
+
+    eq = float(acc.get("equity") or 0.0)
+    last_eq = float(acc.get("last_equity") or eq)
+    day_pnl = eq - last_eq
+    day_pnl_pct = (day_pnl / last_eq) * 100.0 if last_eq > 0 else 0.0
+    return {
+        "account_mode": account_mode.upper(),
+        "endpoint": base_url,
+        "account_number": str(acc.get("account_number") or ""),
+        "status": str(acc.get("status") or ""),
+        "cash": float(acc.get("cash") or 0.0),
+        "buying_power": float(acc.get("buying_power") or 0.0),
+        "equity": eq,
+        "day_pnl": round(day_pnl, 2),
+        "day_pnl_pct": round(day_pnl_pct, 2),
+        "positions_count": len(positions),
+        "positions": positions,
+    }
+
+
+def submit_alpaca_order(
     ticker: str,
     side: str,
     notional_dollars: float,
     entry_price: float,
+    account_mode: str = "DEMO",
     stop_loss: float | None = None,
     take_profit: float | None = None,
+    keys_path: str | Path = DEFAULT_BROKER_KEYS_PATH,
 ) -> dict[str, object]:
-    """Submit a paper-only order (bracket when whole shares + stops fit) to Alpaca Paper API."""
-    keys = load_broker_keys()
-    if not keys["alpaca_api_key"] or not keys["alpaca_secret_key"]:
-        raise RuntimeError("Alpaca Paper API keys not configured.")
-
-    headers = {
-        "APCA-API-KEY-ID": keys["alpaca_api_key"],
-        "APCA-API-SECRET-KEY": keys["alpaca_secret_key"],
-    }
+    """Submit an order strictly to Alpaca Paper (DEMO) or Alpaca Live (LIVE)."""
+    base_url, headers = _alpaca_endpoint_and_headers(account_mode, keys_path)
     sym = ticker.strip().upper()
     side_l = side.strip().lower()
     whole_qty = int(notional_dollars // entry_price) if entry_price > 0 else 0
@@ -133,93 +220,135 @@ def submit_alpaca_paper_bracket_order(
             "time_in_force": "day",
         }
 
-    resp = requests.post(f"{ALPACA_PAPER_URL}/orders", headers=headers, json=body, timeout=10)
+    resp = requests.post(f"{base_url}/orders", headers=headers, json=body, timeout=10)
     if not resp.ok:
-        raise RuntimeError(f"Alpaca Paper order rejected ({resp.status_code}): {resp.text[:250]}")
+        raise RuntimeError(f"Alpaca {account_mode} order rejected ({resp.status_code}): {resp.text[:250]}")
     return resp.json()
 
 
-def get_broker_connectivity_status() -> list[dict[str, str]]:
-    """Return status cards for Local Paper, Alpaca Paper, Finnhub, and IBKR Gateway."""
-    keys = load_broker_keys()
-    cards = [
-        {
-            "name": "Local SQLite Paper Engine",
-            "status": "CONNECTED",
-            "detail": "Stocks/ETFs + Options + Futures paper execution active with $0 API keys.",
-        }
-    ]
+# Backward-compatible alias strictly locked to DEMO (paper)
+def submit_alpaca_paper_bracket_order(
+    ticker: str,
+    side: str,
+    notional_dollars: float,
+    entry_price: float,
+    stop_loss: float | None = None,
+    take_profit: float | None = None,
+) -> dict[str, object]:
+    return submit_alpaca_order(
+        ticker=ticker,
+        side=side,
+        notional_dollars=notional_dollars,
+        entry_price=entry_price,
+        account_mode="DEMO",
+        stop_loss=stop_loss,
+        take_profit=take_profit,
+    )
 
-    if keys["alpaca_api_key"] and keys["alpaca_secret_key"]:
-        try:
-            r = requests.get(
-                f"{ALPACA_PAPER_URL}/account",
-                headers={
-                    "APCA-API-KEY-ID": keys["alpaca_api_key"],
-                    "APCA-API-SECRET-KEY": keys["alpaca_secret_key"],
-                },
-                timeout=5,
-            )
-            if r.ok:
-                eq = float(r.json().get("equity") or 0.0)
+
+def emergency_cancel_and_flatten_alpaca(
+    account_mode: str = "DEMO",
+    close_positions: bool = True,
+    keys_path: str | Path = DEFAULT_BROKER_KEYS_PATH,
+) -> list[str]:
+    """Cancel all open Alpaca orders (and optionally liquidate positions) during Master Kill-Switch."""
+    base_url, headers = _alpaca_endpoint_and_headers(account_mode, keys_path)
+    msgs: list[str] = []
+    r_ord = requests.delete(f"{base_url}/orders", headers=headers, timeout=10)
+    msgs.append(f"Alpaca {account_mode}: Cancel open orders → HTTP {r_ord.status_code}")
+    if close_positions:
+        r_pos = requests.delete(f"{base_url}/positions", headers=headers, timeout=10)
+        msgs.append(f"Alpaca {account_mode}: Flatten open positions → HTTP {r_pos.status_code}")
+    return msgs
+
+
+def get_broker_connectivity_status(
+    account_mode: str = "DEMO",
+    keys_path: str | Path = DEFAULT_BROKER_KEYS_PATH,
+) -> list[dict[str, str]]:
+    """Return separate connection health cards for DEMO and LIVE accounts."""
+    keys = load_broker_keys(keys_path)
+    cards: list[dict[str, str]] = []
+
+    if account_mode.upper() == "DEMO":
+        cards.append(
+            {
+                "name": "DEMO · Local SQLite Paper Engine",
+                "status": "CONNECTED",
+                "detail": "Built-in Stocks/ETFs + Options + Futures virtual simulator ($0 keys).",
+            }
+        )
+        if keys["alpaca_demo_api_key"] and keys["alpaca_demo_secret_key"]:
+            try:
+                info = get_alpaca_account_info("DEMO", keys_path)
                 cards.append(
                     {
-                        "name": "Alpaca Paper + IEX Feed",
+                        "name": "DEMO · Alpaca Paper API",
                         "status": "CONNECTED",
-                        "detail": f"Paper server ready (Equity ${eq:,.2f} · Server-side Bracket Orders enabled).",
+                        "detail": f"Paper Equity ${info['equity']:,.2f} · Cash ${info['cash']:,.2f} · {info['positions_count']} open pos.",
                     }
                 )
-            else:
+            except Exception as exc:
+                cards.append({"name": "DEMO · Alpaca Paper API", "status": "ERROR", "detail": str(exc)[:90]})
+        else:
+            cards.append(
+                {
+                    "name": "DEMO · Alpaca Paper API",
+                    "status": "NOT CONFIGURED",
+                    "detail": "Optional free Alpaca Paper keys for broker-side paper bracket orders.",
+                }
+            )
+        ibkr_url = keys["ibkr_demo_gateway_url"]
+        ibkr_lbl = "DEMO · IBKR Paper Gateway"
+    else:
+        if keys["alpaca_live_api_key"] and keys["alpaca_live_secret_key"]:
+            try:
+                info = get_alpaca_account_info("LIVE", keys_path)
                 cards.append(
-                    {"name": "Alpaca Paper + IEX Feed", "status": "ERROR", "detail": f"Auth error ({r.status_code})"}
+                    {
+                        "name": "LIVE · Alpaca Real-Money API",
+                        "status": "CONNECTED",
+                        "detail": f"REAL Equity ${info['equity']:,.2f} · Buying Power ${info['buying_power']:,.2f} · {info['positions_count']} open pos.",
+                    }
                 )
-        except Exception as exc:
-            cards.append({"name": "Alpaca Paper + IEX Feed", "status": "OFFLINE", "detail": str(exc)[:80]})
-    else:
-        cards.append(
-            {
-                "name": "Alpaca Paper + IEX Feed",
-                "status": "NOT CONFIGURED",
-                "detail": "Optional free keys for real-time US IEX quotes & broker-side bracket orders.",
-            }
-        )
+            except Exception as exc:
+                cards.append({"name": "LIVE · Alpaca Real-Money API", "status": "ERROR", "detail": str(exc)[:90]})
+        else:
+            cards.append(
+                {
+                    "name": "LIVE · Alpaca Real-Money API",
+                    "status": "NOT CONFIGURED",
+                    "detail": "Add your Alpaca LIVE API keys below when you are ready to connect a real funded account.",
+                }
+            )
+        ibkr_url = keys["ibkr_live_gateway_url"]
+        ibkr_lbl = "LIVE · IBKR Real-Money Gateway"
 
-    if keys["finnhub_api_key"]:
-        cards.append(
-            {
-                "name": "Finnhub Real-Time Quotes",
-                "status": "CONFIGURED",
-                "detail": "Active real-time US stock quote override ahead of Yahoo Finance.",
-            }
-        )
-    else:
-        cards.append(
-            {
-                "name": "Finnhub Real-Time Quotes",
-                "status": "NOT CONFIGURED",
-                "detail": "Optional free Finnhub key for sub-second US stock quotes.",
-            }
-        )
-
-    if keys["ibkr_gateway_url"]:
+    if ibkr_url:
         try:
-            r = requests.get(f"{keys['ibkr_gateway_url'].rstrip('/')}/v1/api/iserver/auth/status", verify=False, timeout=4)
+            r = requests.get(f"{ibkr_url.rstrip('/')}/v1/api/iserver/auth/status", verify=False, timeout=4)
             st_lbl = "CONNECTED" if r.ok else f"HTTP {r.status_code}"
         except Exception:
             st_lbl = "UNREACHABLE"
-        cards.append(
-            {
-                "name": "IBKR Client Portal (Options/Futures)",
-                "status": st_lbl,
-                "detail": f"Gateway: {keys['ibkr_gateway_url']}",
-            }
-        )
+        cards.append({"name": ibkr_lbl, "status": st_lbl, "detail": f"Gateway: {ibkr_url}"})
     else:
         cards.append(
             {
-                "name": "IBKR Client Portal (Options/Futures)",
+                "name": ibkr_lbl,
                 "status": "NOT CONFIGURED",
-                "detail": "Optional local IBKR Gateway URL for live-paper Options & CME Micro Futures execution.",
+                "detail": "Optional IBKR Client Portal URL for Options & CME Micro Futures.",
             }
         )
+
+    cards.append(
+        {
+            "name": "Market Data · Finnhub Real-Time",
+            "status": "CONFIGURED" if keys["finnhub_api_key"] else "NOT CONFIGURED",
+            "detail": (
+                "Sub-second US stock quotes active (read-only)."
+                if keys["finnhub_api_key"]
+                else "Optional free Finnhub key for real-time US stock quotes (Yahoo Finance active by default)."
+            ),
+        }
+    )
     return cards

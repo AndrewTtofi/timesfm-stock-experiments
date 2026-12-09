@@ -164,3 +164,65 @@ def test_master_kill_switch_pauses_cancels_and_flattens(tmp_path: Path) -> None:
     assert store.list_proposals("PENDING").empty
     assert broker.get_positions_raw() == {}
     assert any("KILL-SWITCH ACTIVE" in a for a in acts)
+
+
+def test_live_safety_locks_block_unarmed_overcap_and_daily_limit(tmp_path: Path) -> None:
+    import pytest
+    from src.trading.autopilot_engine import validate_live_order_safety
+
+    store = AutopilotStore(db_path=tmp_path / "ap_live.db")
+
+    # Lock 1: DEMO mode cannot pass LIVE validation
+    with pytest.raises(RuntimeError, match="not LIVE"):
+        validate_live_order_safety(AutopilotConfig(account_mode="DEMO", live_trading_armed=True), 100.0, store)
+
+    # Lock 2: Disarmed LIVE blocks order
+    with pytest.raises(RuntimeError, match="DISARMED"):
+        validate_live_order_safety(AutopilotConfig(account_mode="LIVE", live_trading_armed=False), 100.0, store)
+
+    # Lock 3: Per-order cap blocks oversized order
+    cfg_armed = AutopilotConfig(
+        account_mode="LIVE",
+        live_trading_armed=True,
+        max_live_order_dollars=250.0,
+        max_live_daily_dollars=400.0,
+    )
+    with pytest.raises(RuntimeError, match="per-order LIVE cap"):
+        validate_live_order_safety(cfg_armed, 300.0, store)
+
+    # Valid order within caps passes
+    validate_live_order_safety(cfg_armed, 250.0, store)
+
+    # Lock 4: Daily spend cap blocks cumulative excess
+    store.record_broker_execution("LIVE", "SPY", "BUY", 250.0, "ord-1")
+    with pytest.raises(RuntimeError, match="Daily LIVE spend cap"):
+        validate_live_order_safety(cfg_armed, 200.0, store)
+
+
+def test_broker_keys_keep_demo_and_live_strictly_separated(tmp_path: Path) -> None:
+    from src.trading.broker_bridge import (
+        ALPACA_LIVE_URL,
+        ALPACA_PAPER_URL,
+        _alpaca_endpoint_and_headers,
+        load_broker_keys,
+        save_broker_keys,
+    )
+
+    kp = tmp_path / "keys.json"
+    save_broker_keys(
+        alpaca_demo_api_key="PK_DEMO",
+        alpaca_demo_secret_key="SK_DEMO",
+        alpaca_live_api_key="AK_LIVE",
+        alpaca_live_secret_key="SK_LIVE",
+        path=kp,
+    )
+    loaded = load_broker_keys(kp)
+    assert loaded["alpaca_demo_api_key"] == "PK_DEMO"
+    assert loaded["alpaca_live_api_key"] == "AK_LIVE"
+
+    demo_url, demo_h = _alpaca_endpoint_and_headers("DEMO", kp)
+    live_url, live_h = _alpaca_endpoint_and_headers("LIVE", kp)
+    assert demo_url == ALPACA_PAPER_URL
+    assert demo_h["APCA-API-KEY-ID"] == "PK_DEMO"
+    assert live_url == ALPACA_LIVE_URL
+    assert live_h["APCA-API-KEY-ID"] == "AK_LIVE"

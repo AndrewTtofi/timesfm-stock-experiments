@@ -15,8 +15,11 @@ from src.trading.autopilot_state import (
     save_autopilot_config,
 )
 from src.trading.broker_bridge import (
+    emergency_cancel_and_flatten_alpaca,
     fetch_realtime_quote,
-    submit_alpaca_paper_bracket_order,
+    get_alpaca_account_info,
+    load_broker_keys,
+    submit_alpaca_order,
 )
 from src.trading.derivatives_paper import DerivativesPaperJournal
 from src.trading.live_tracker import mark_derivatives_position_live
@@ -132,13 +135,38 @@ def _manage_open_derivatives_positions(
     return exits, notes
 
 
+def validate_live_order_safety(
+    cfg: AutopilotConfig,
+    notional_dollars: float,
+    store: AutopilotStore,
+) -> None:
+    """Hard 4-lock safety check before ANY real-money LIVE order is ever sent to a broker."""
+    if cfg.account_mode.upper() != "LIVE":
+        raise RuntimeError("Account mode is not LIVE — refusing to touch live broker endpoint.")
+    if cfg.kill_switch_active:
+        raise RuntimeError(f"Master Kill-Switch is ACTIVE ({cfg.kill_switch_reason}) — all LIVE orders blocked.")
+    if not cfg.live_trading_armed:
+        raise RuntimeError(
+            "LIVE Trading Safety Lock is DISARMED. Open Autopilot → LIVE Account Setup and type 'ENABLE LIVE' to arm."
+        )
+    if notional_dollars > cfg.max_live_order_dollars:
+        raise RuntimeError(
+            f"Order size (${notional_dollars:,.2f}) exceeds your hard per-order LIVE cap (${cfg.max_live_order_dollars:,.2f})."
+        )
+    spent_today = store.get_today_live_notional()
+    if spent_today + notional_dollars > cfg.max_live_daily_dollars:
+        raise RuntimeError(
+            f"Daily LIVE spend cap exceeded: ${spent_today:,.2f} used + ${notional_dollars:,.2f} > ${cfg.max_live_daily_dollars:,.2f} limit."
+        )
+
+
 def approve_proposal(
     prop_id: int,
     cfg: AutopilotConfig | None = None,
     broker: LocalPaperBroker | None = None,
     store: AutopilotStore | None = None,
 ) -> str:
-    """Execute one pending Co-Pilot trade proposal into Local Paper (or Alpaca Paper)."""
+    """Execute one pending Co-Pilot trade proposal into DEMO (Paper) or LIVE (Real Money) account."""
     c = cfg or load_autopilot_config()
     st_db = store or AutopilotStore()
     bk = broker or LocalPaperBroker()
@@ -152,17 +180,36 @@ def approve_proposal(
     notional = float(prop["notional_dollars"])
     live_p, feed = fetch_realtime_quote(sym, fallback=float(prop["price"]))
     total_friction = c.fee_bps + c.slippage_bps
+    acct_mode = c.account_mode.upper()
 
-    if c.use_alpaca_paper:
-        res = submit_alpaca_paper_bracket_order(
+    if acct_mode == "LIVE":
+        # Strict 4-lock safety guard before touching real money!
+        validate_live_order_safety(c, notional, st_db)
+        res = submit_alpaca_order(
             ticker=sym,
             side=side,
             notional_dollars=notional,
             entry_price=live_p,
+            account_mode="LIVE",
             stop_loss=prop["stop_loss"],
             take_profit=prop["take_profit"],
         )
-        msg = f"Approved #{prop_id} → Alpaca Paper {side} {sym} ${notional:,.0f} @ ${live_p:,.2f} ({feed}, id={res.get('id')})"
+        ord_id = str(res.get("id") or "")
+        st_db.record_broker_execution("LIVE", sym, side, notional, ord_id)
+        msg = f"[LIVE REAL MONEY] Approved #{prop_id} → Alpaca LIVE {side} {sym} ${notional:,.2f} @ ${live_p:,.2f} ({feed}, id={ord_id})"
+    elif c.use_alpaca_paper:
+        res = submit_alpaca_order(
+            ticker=sym,
+            side=side,
+            notional_dollars=notional,
+            entry_price=live_p,
+            account_mode="DEMO",
+            stop_loss=prop["stop_loss"],
+            take_profit=prop["take_profit"],
+        )
+        ord_id = str(res.get("id") or "")
+        st_db.record_broker_execution("DEMO", sym, side, notional, ord_id)
+        msg = f"[DEMO PAPER] Approved #{prop_id} → Alpaca Paper {side} {sym} ${notional:,.0f} @ ${live_p:,.2f} ({feed}, id={ord_id})"
     else:
         bk.execute_order(
             ticker=sym,
@@ -173,12 +220,13 @@ def approve_proposal(
             stop_loss=prop["stop_loss"] if side == "BUY" else None,
             take_profit=prop["take_profit"] if side == "BUY" else None,
             source="autopilot_approved",
-            rationale=f"Co-Pilot Approved #{prop_id}: {prop['rationale']}",
+            rationale=f"[DEMO] Co-Pilot Approved #{prop_id}: {prop['rationale']}",
         )
-        msg = f"Approved #{prop_id} → Local Paper {side} {sym} ${notional:,.0f} @ ${live_p:,.2f} ({feed}, {total_friction:.0f}bps friction)"
+        st_db.record_broker_execution("DEMO", sym, side, notional, "local_sqlite")
+        msg = f"[DEMO PAPER] Approved #{prop_id} → Local Paper {side} {sym} ${notional:,.0f} @ ${live_p:,.2f} ({feed}, {total_friction:.0f}bps friction)"
 
     st_db.mark_proposal(prop_id, "APPROVED")
-    st_db.log_event("EXECUTION", msg, severity="SUCCESS")
+    st_db.log_event("EXECUTION", msg, severity="WARNING" if acct_mode == "LIVE" else "SUCCESS")
     return msg
 
 
@@ -192,8 +240,10 @@ def trigger_master_kill_switch(
 ) -> list[str]:
     """Emergency safety brake: pause Autopilot, cancel pending queue, and optionally flatten all paper books to cash."""
     cfg = load_autopilot_config(cfg_path) if cfg_path else load_autopilot_config()
+    was_live = cfg.account_mode.upper() == "LIVE"
     cfg.kill_switch_active = True
     cfg.kill_switch_reason = reason
+    cfg.live_trading_armed = False  # Always disarm LIVE trading on kill-switch!
     cfg.mode = "PAUSED"
     if cfg_path:
         save_autopilot_config(cfg, cfg_path)
@@ -204,10 +254,19 @@ def trigger_master_kill_switch(
     bk = broker or LocalPaperBroker()
     dj = journal or DerivativesPaperJournal()
 
-    actions: list[str] = [f"KILL-SWITCH ACTIVE: Autopilot set to PAUSED ({reason})."]
+    actions: list[str] = [f"KILL-SWITCH ACTIVE: Autopilot set to PAUSED & LIVE disarmed ({reason})."]
     cancelled = st_db.cancel_all_pending()
     if cancelled:
         actions.append(f"Cancelled {cancelled} pending Co-Pilot proposal(s).")
+
+    # If LIVE Alpaca keys were active, also cancel open live broker orders (and flatten if requested)
+    if was_live:
+        keys = load_broker_keys()
+        if keys["alpaca_live_api_key"] and keys["alpaca_live_secret_key"]:
+            try:
+                actions.extend(emergency_cancel_and_flatten_alpaca("LIVE", close_positions=flatten_all_positions))
+            except Exception as exc:
+                actions.append(f"Alpaca LIVE cancel error: {exc}")
 
     if flatten_all_positions:
         # 1. Flatten all open Stock/ETF Paper positions
@@ -496,15 +555,22 @@ def run_autopilot_cycle(
             f"Shields: VIX={vix_rep.regime}, News={news_status}."
         )
 
-        if c.mode == "FULL_AUTO_PAPER" and not c.kill_switch_active:
+        # Safety Lock: LIVE real-money accounts ALWAYS require Co-Pilot 1-click approval (never unattended full-auto)
+        allow_auto_exec = (
+            c.mode == "FULL_AUTO_PAPER"
+            and c.account_mode.upper() == "DEMO"
+            and not c.kill_switch_active
+        )
+        if allow_auto_exec:
             total_friction = c.fee_bps + c.slippage_bps
             try:
                 if c.use_alpaca_paper:
-                    submit_alpaca_paper_bracket_order(
+                    submit_alpaca_order(
                         ticker=sig.ticker,
                         side=side_word,
                         notional_dollars=trade_dollars,
                         entry_price=sig.current_price,
+                        account_mode="DEMO",
                         stop_loss=sig.stop_loss_price if side_word == "BUY" else None,
                         take_profit=sig.take_profit_price if side_word == "BUY" else None,
                     )
