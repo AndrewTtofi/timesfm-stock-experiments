@@ -26,7 +26,20 @@ docker compose run --rm timesfm python scripts/smoke_test.py
 docker compose run --rm timesfm pytest -v
 ```
 
-### 4. Run a Walk-Forward Experiment
+### 4. Launch the Real-Time Web Dashboard (Streamlit + Plotly)
+```bash
+docker compose up -d ui
+```
+Then open **http://localhost:8501** in your browser for:
+- **Live Forecast Monitor**: auto-refreshing intraday/daily Yahoo Finance quotes + GPU-accelerated TimesFM 2.5 forecast fan & watchlist batch scanner.
+- **Walk-Forward Backtest Lab**: interactive saved-run explorer (with live strategy/cost simulation) + live streaming walk-forward runner.
+
+Stop the UI anytime with:
+```bash
+docker compose stop ui
+```
+
+### 5. Run a Walk-Forward Experiment via CLI
 ```bash
 docker compose run --rm timesfm python scripts/run_experiment.py --config configs/default.yaml
 ```

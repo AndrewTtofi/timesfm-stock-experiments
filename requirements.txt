@@ -7,3 +7,5 @@ matplotlib
 pyyaml
 pyarrow
 pytest
+streamlit
+plotly

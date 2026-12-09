@@ -17,9 +17,9 @@ env/
 !.env.example
 
 # Cached market data, logs, and generated experiment outputs/plots
-data/
-outputs/
-logs/
+/data/
+/outputs/
+/logs/
 *.log
 *.parquet
 *.png

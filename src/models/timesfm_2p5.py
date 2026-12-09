@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import numpy as np
 import torch
 
@@ -18,6 +20,7 @@ class TimesFM2p5Forecaster(BaseForecaster):
         )
         self._model = None
         self._compiled_horizon: int | None = None
+        self.on_batch_progress: Callable[[int, int], None] | None = None
 
     def _ensure_loaded(self, horizon: int) -> None:
         import timesfm
@@ -92,6 +95,9 @@ class TimesFM2p5Forecaster(BaseForecaster):
 
             point_chunks.append(point_arr)
             quantile_chunks.append(q_arr)
+            if self.on_batch_progress is not None:
+                done = min(start + batch_size, len(contexts))
+                self.on_batch_progress(done, len(contexts))
 
         return ForecastOutput(
             point=np.concatenate(point_chunks, axis=0),

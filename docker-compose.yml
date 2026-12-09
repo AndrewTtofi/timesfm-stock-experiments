@@ -25,6 +25,39 @@ services:
               count: all
               capabilities: [gpu]
 
+  ui:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        PYTORCH_INDEX_URL: ${PYTORCH_INDEX_URL:-https://download.pytorch.org/whl/cu128}
+    image: timesfm-stock-experiments:latest
+    container_name: timesfm-stock-ui
+    working_dir: /workspace
+    shm_size: "4gb"
+    ports:
+      - "8501:8501"
+    environment:
+      - HF_HOME=/root/.cache/huggingface
+      - HF_TOKEN=${HF_TOKEN:-}
+      - MPLBACKEND=Agg
+      - PYTHONPATH=/workspace
+    volumes:
+      - .:/workspace
+      - hf_cache:/root/.cache/huggingface
+    command: >
+      streamlit run app/dashboard.py
+      --server.address=0.0.0.0
+      --server.port=8501
+      --server.headless=true
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
 volumes:
   hf_cache:
     name: timesfm_hf_cache
