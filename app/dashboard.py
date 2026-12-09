@@ -13,7 +13,6 @@ import streamlit as st
 import torch
 
 from app.analytics import (
-    ASSET_DIRECTORY,
     DEFAULT_UNIVERSE,
     HORIZON_PRESETS,
     PortfolioScenarioResult,
@@ -22,9 +21,12 @@ from app.analytics import (
     asset_links,
     asset_name,
     compute_implied_price_cone,
+    get_full_asset_directory,
     historical_crisis_replay,
     plain_stance,
+    save_custom_asset,
     scan_assets_with_timesfm,
+    search_yahoo_symbols,
     simulate_portfolio_scenario,
 )
 from app.charts import (
@@ -529,15 +531,16 @@ def render_ask_and_query_tab(prepost: bool) -> None:
         help="Scan multiple market categories plus any custom tickers in one GPU batch, then filter by trend direction, volatility risk, minimum projected move, or pullbacks.",
     )
 
-    all_categories = sorted({v["category"] for v in ASSET_DIRECTORY.values()})
+    full_dir = get_full_asset_directory()
+    all_categories = sorted({v["category"] for v in full_dir.values()})
     f1, f2, f3, f4 = st.columns([1.6, 1.5, 1.3, 1.3])
     with f1:
         sel_cats = st.multiselect(
             "Asset Categories",
             all_categories,
-            default=all_categories[:4],
+            default=all_categories[:3],
             key="scr_cats",
-            help="Choose which market groups (broad US indexes, mega-cap tech, bonds, gold, sectors, crypto) to include in your query.",
+            help="Choose from 60+ built-in assets across US indexes, Tech & AI, US Sectors, Blue-Chip Dividends, Europe/International, Bonds & Cash, Commodities, Crypto, plus your custom assets.",
         )
         extra_syms = st.text_input(
             "Add Custom Tickers (comma-separated)",
@@ -599,7 +602,7 @@ def render_ask_and_query_tab(prepost: bool) -> None:
         key="run_screener_btn",
         help="Fetch live market data for all selected categories + custom tickers and forecast them together in a single GPU batch.",
     ):
-        chosen = [sym for sym, info in ASSET_DIRECTORY.items() if info["category"] in sel_cats]
+        chosen = [sym for sym, info in full_dir.items() if info["category"] in sel_cats]
         for extra in extra_syms.split(","):
             s = extra.strip().upper()
             if s and s not in chosen:
@@ -1062,22 +1065,65 @@ def render_scenario_studio_tab() -> None:
             value=str(sp["name"]),
             help="Give this scenario a memorable name so you can compare it against other saved scenarios below.",
         )
-        all_known = list(ASSET_DIRECTORY.keys())
+        full_dir = get_full_asset_directory()
+        all_known = list(full_dir.keys())
         default_tickers = list(st.session_state["sc_portfolio_preset"].keys())
         chosen_assets = st.multiselect(
-            "Select Portfolio Assets",
+            f"Select Portfolio Assets ({len(all_known)} available in library)",
             options=all_known,
             default=[t for t in default_tickers if t in all_known] or ["SPY"],
-            help="Pick one or more assets to combine. Real historical cross-asset correlations are used when simulating paths.",
+            format_func=lambda s: f"{s} — {full_dir[s]['name']} ({full_dir[s]['category']})",
+            help="Choose from 60+ global stocks, ETFs, sectors, bonds, commodities, crypto, and any custom assets you search & add below.",
         )
+
+        # Live Global Symbol Search (by company name, ETF, sector, or keyword)
+        with st.expander("Search & Add Any Global Stock, ETF, Bond, or Crypto (by name or keyword)"):
+            sq1, sq2 = st.columns([3.2, 1.0])
+            with sq1:
+                search_q = st.text_input(
+                    "Search by company name, ETF, sector, or country",
+                    value="",
+                    placeholder="e.g. Ferrari, Semiconductor, Japan, Ethereum, Coca-Cola, Vanguard",
+                    key="sc_global_search",
+                    help="Queries Yahoo Finance live across all global exchanges so you do not need to memorize ticker symbols.",
+                )
+            with sq2:
+                st.write("")
+                st.write("")
+                do_search = st.button("Search Global", use_container_width=True, key="sc_global_search_btn")
+
+            if do_search and search_q.strip():
+                st.session_state["sc_search_results"] = search_yahoo_symbols(search_q, max_results=8)
+
+            results = st.session_state.get("sc_search_results", [])
+            if results:
+                for item in results:
+                    r_col1, r_col2 = st.columns([3.4, 1.1])
+                    r_col1.markdown(
+                        f"**{item['symbol']}** — {item['name']} · `{item['type']}` ({item['exchange']})"
+                    )
+                    if r_col2.button(
+                        "+ Add to Library",
+                        key=f"add_sym_{item['symbol']}",
+                        use_container_width=True,
+                        help=f"Save {item['symbol']} permanently to your asset library and include it in your portfolio.",
+                    ):
+                        save_custom_asset(item["symbol"], item["name"], category="My Custom Assets")
+                        preset_copy = dict(st.session_state["sc_portfolio_preset"])
+                        preset_copy[item["symbol"]] = preset_copy.get(item["symbol"], 20)
+                        st.session_state["sc_portfolio_preset"] = preset_copy
+                        st.rerun()
+
         custom_asset = st.text_input(
-            "Add any custom ticker (optional)",
+            "Or paste any ticker directly (comma-separated, optional)",
             value="",
-            placeholder="e.g. AMD, VOO",
-            help="Enter any Yahoo Finance symbol not in the dropdown list to include it in your scenario.",
+            placeholder="e.g. RACE, SOXX, ETH-USD",
+            help="Quickly include one or more exact Yahoo Finance ticker symbols directly in this simulation.",
         ).strip().upper()
-        if custom_asset and custom_asset not in chosen_assets:
-            chosen_assets.append(custom_asset)
+        for tok in custom_asset.split(","):
+            t = tok.strip()
+            if t and t not in chosen_assets:
+                chosen_assets.append(t)
 
         weights: dict[str, float] = {}
         if chosen_assets:

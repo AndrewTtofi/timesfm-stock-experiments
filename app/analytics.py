@@ -1,107 +1,466 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import yfinance as yf
 
 from src.data.loader import fetch_live_ohlcv
 from src.models.timesfm_2p5 import TimesFM2p5Forecaster
 
+CUSTOM_ASSETS_PATH = Path("data/custom_assets.json")
+
 ASSET_DIRECTORY: dict[str, dict[str, str]] = {
+    # --- US Broad Market Indexes ---
     "SPY": {
-        "name": "S&P 500 ETF",
+        "name": "SPDR S&P 500 ETF",
         "category": "US Broad Market",
         "aliases": "s&p,sp500,s&p 500,us market,spy",
         "description": "Tracks the 500 largest US public companies (Apple, Microsoft, Nvidia, Amazon, etc.) — the primary benchmark for the overall US stock market.",
     },
+    "VOO": {
+        "name": "Vanguard S&P 500 ETF",
+        "category": "US Broad Market",
+        "aliases": "vanguard s&p,voo",
+        "description": "Low-cost Vanguard ETF tracking the S&P 500 index of 500 largest US companies.",
+    },
+    "VTI": {
+        "name": "Vanguard Total US Stock Market ETF",
+        "category": "US Broad Market",
+        "aliases": "total market,vti",
+        "description": "Covers nearly the entire US equity market (large, mid, and small-cap stocks combined).",
+    },
     "QQQ": {
-        "name": "Nasdaq 100 ETF",
-        "category": "US Tech Index",
-        "aliases": "nasdaq,tech,qqq",
-        "description": "Tracks the 100 largest non-financial companies on the Nasdaq — heavily concentrated in major US technology and AI leaders.",
+        "name": "Invesco Nasdaq 100 ETF",
+        "category": "US Broad Market",
+        "aliases": "nasdaq,tech index,qqq",
+        "description": "Tracks the 100 largest non-financial companies on the Nasdaq — heavily weighted toward US technology and AI leaders.",
+    },
+    "DIA": {
+        "name": "SPDR Dow Jones Industrial ETF",
+        "category": "US Broad Market",
+        "aliases": "dow,dow jones,dia",
+        "description": "Tracks the 30 iconic blue-chip US companies in the Dow Jones Industrial Average.",
     },
     "IWM": {
-        "name": "Russell 2000 ETF",
-        "category": "US Small Caps",
+        "name": "iShares Russell 2000 ETF",
+        "category": "US Broad Market",
         "aliases": "russell,small cap,small caps,iwm",
-        "description": "Tracks 2,000 smaller US companies — tends to swing more than large caps and is sensitive to US economic growth and interest rates.",
+        "description": "Tracks 2,000 smaller US companies — tends to swing more than large caps and is sensitive to US growth and interest rates.",
     },
+    # --- Mega-Cap Tech & AI ---
     "AAPL": {
         "name": "Apple Inc.",
-        "category": "Mega-Cap Tech",
+        "category": "Tech & AI Leaders",
         "aliases": "apple,aapl",
         "description": "Global consumer technology giant behind iPhone, Mac, iPad, and Apple Services.",
     },
     "MSFT": {
         "name": "Microsoft Corp.",
-        "category": "Mega-Cap Tech",
+        "category": "Tech & AI Leaders",
         "aliases": "microsoft,msft",
         "description": "Enterprise software, Azure cloud infrastructure, and AI leader.",
     },
     "NVDA": {
         "name": "NVIDIA Corp.",
-        "category": "Semiconductors / AI",
+        "category": "Tech & AI Leaders",
         "aliases": "nvidia,nvda,chips",
         "description": "Leading designer of AI data-center GPUs and accelerated computing chips; high growth with higher price swings.",
     },
     "AMZN": {
         "name": "Amazon.com Inc.",
-        "category": "Mega-Cap Tech",
+        "category": "Tech & AI Leaders",
         "aliases": "amazon,amzn",
         "description": "Global e-commerce and AWS cloud computing leader.",
     },
     "GOOGL": {
         "name": "Alphabet Inc.",
-        "category": "Mega-Cap Tech",
+        "category": "Tech & AI Leaders",
         "aliases": "google,alphabet,googl,goog",
         "description": "Parent company of Google Search, YouTube, Android, and Google Cloud.",
     },
     "META": {
         "name": "Meta Platforms",
-        "category": "Mega-Cap Tech",
+        "category": "Tech & AI Leaders",
         "aliases": "meta,facebook",
         "description": "Parent company of Facebook, Instagram, WhatsApp, and AI/VR platforms.",
     },
     "TSLA": {
         "name": "Tesla Inc.",
-        "category": "Automotive / EV",
+        "category": "Tech & AI Leaders",
         "aliases": "tesla,tsla",
         "description": "Electric vehicle, battery storage, and autonomy/robotics company; historically very volatile.",
     },
-    "GLD": {
-        "name": "SPDR Gold Shares",
-        "category": "Commodities / Hedge",
-        "aliases": "gold,gld",
-        "description": "Physically backed gold ETF tracking gold bullion prices — commonly used as an inflation and market-stress hedge.",
+    "AVGO": {
+        "name": "Broadcom Inc.",
+        "category": "Tech & AI Leaders",
+        "aliases": "broadcom,avgo",
+        "description": "Major semiconductor and infrastructure software company powering AI networking and custom silicon.",
     },
-    "TLT": {
-        "name": "20+ Yr US Treasuries",
-        "category": "Bonds / Defensive",
-        "aliases": "bonds,treasury,treasuries,tlt",
-        "description": "Long-term US government Treasury bonds — typically benefits when interest rates fall or investors seek safety.",
+    "AMD": {
+        "name": "Advanced Micro Devices",
+        "category": "Tech & AI Leaders",
+        "aliases": "amd",
+        "description": "CPU and AI GPU semiconductor designer competing in data centers and PCs.",
     },
-    "XLE": {
-        "name": "Energy Select ETF",
-        "category": "Energy Sector",
-        "aliases": "energy,oil,xle",
-        "description": "Basket of major US oil, gas, and energy companies (ExxonMobil, Chevron, etc.).",
+    "TSM": {
+        "name": "Taiwan Semiconductor (TSMC)",
+        "category": "Tech & AI Leaders",
+        "aliases": "tsmc,tsm,taiwan semiconductor",
+        "description": "World's largest contract chip foundry manufacturing advanced chips for Apple, Nvidia, and AMD.",
+    },
+    "SMH": {
+        "name": "VanEck Semiconductor ETF",
+        "category": "Tech & AI Leaders",
+        "aliases": "semiconductors,smh",
+        "description": "Basket of the 25 largest global semiconductor companies (Nvidia, TSMC, Broadcom, ASML, AMD).",
+    },
+    "NFLX": {
+        "name": "Netflix Inc.",
+        "category": "Tech & AI Leaders",
+        "aliases": "netflix,nflx",
+        "description": "Global streaming entertainment leader.",
+    },
+    "PLTR": {
+        "name": "Palantir Technologies",
+        "category": "Tech & AI Leaders",
+        "aliases": "palantir,pltr",
+        "description": "Enterprise and defense AI data-analytics software company; high growth and high volatility.",
+    },
+    # --- US Sector ETFs ---
+    "XLK": {
+        "name": "Technology Select Sector ETF",
+        "category": "US Sectors",
+        "aliases": "xlk,tech sector",
+        "description": "S&P 500 technology sector ETF (Apple, Microsoft, Nvidia, Broadcom).",
     },
     "XLF": {
-        "name": "Financial Select ETF",
-        "category": "Financials Sector",
+        "name": "Financial Select Sector ETF",
+        "category": "US Sectors",
         "aliases": "banks,financials,xlf",
-        "description": "Basket of major US banks, insurers, and financial firms (JPMorgan, Berkshire, Visa, etc.).",
+        "description": "Basket of major US banks, insurers, and payment networks (JPMorgan, Berkshire, Visa).",
     },
+    "XLV": {
+        "name": "Health Care Select Sector ETF",
+        "category": "US Sectors",
+        "aliases": "healthcare,pharma,xlv",
+        "description": "Defensive basket of major US healthcare, pharma, and biotech firms (Eli Lilly, UnitedHealth, J&J).",
+    },
+    "XLE": {
+        "name": "Energy Select Sector ETF",
+        "category": "US Sectors",
+        "aliases": "energy,oil,xle",
+        "description": "Basket of major US oil, gas, and energy companies (ExxonMobil, Chevron).",
+    },
+    "XLI": {
+        "name": "Industrial Select Sector ETF",
+        "category": "US Sectors",
+        "aliases": "industrials,xli",
+        "description": "US aerospace, defense, machinery, and logistics leaders (GE, Caterpillar, Uber).",
+    },
+    "XLP": {
+        "name": "Consumer Staples Select ETF",
+        "category": "US Sectors",
+        "aliases": "staples,defensive stocks,xlp",
+        "description": "Everyday essentials (Costco, Procter & Gamble, Walmart, Coca-Cola) — historically steadier in recessions.",
+    },
+    "XLY": {
+        "name": "Consumer Discretionary ETF",
+        "category": "US Sectors",
+        "aliases": "discretionary,retail,xly",
+        "description": "Consumer spending stocks (Amazon, Tesla, Home Depot, McDonald's).",
+    },
+    "XLU": {
+        "name": "Utilities Select Sector ETF",
+        "category": "US Sectors",
+        "aliases": "utilities,power,xlu",
+        "description": "US electric and power utilities — dividend-paying and tied to AI data-center power demand.",
+    },
+    "XLRE": {
+        "name": "Real Estate Select Sector ETF",
+        "category": "US Sectors",
+        "aliases": "real estate,reits,xlre",
+        "description": "US commercial, data-center, and residential REITs; sensitive to interest rates.",
+    },
+    # --- Blue-Chip Value & Dividends ---
+    "BRK-B": {
+        "name": "Berkshire Hathaway (Class B)",
+        "category": "Blue-Chip & Dividends",
+        "aliases": "berkshire,buffett,brk",
+        "description": "Diversified conglomerate run by Berkshire Hathaway owning insurance, rail, energy, and blue-chip equities.",
+    },
+    "JPM": {
+        "name": "JPMorgan Chase & Co.",
+        "category": "Blue-Chip & Dividends",
+        "aliases": "jpmorgan,jp morgan,jpm",
+        "description": "Largest US bank across consumer banking, investment banking, and asset management.",
+    },
+    "V": {
+        "name": "Visa Inc.",
+        "category": "Blue-Chip & Dividends",
+        "aliases": "visa",
+        "description": "Global digital payments network earning fees on card and cross-border transactions.",
+    },
+    "LLY": {
+        "name": "Eli Lilly and Co.",
+        "category": "Blue-Chip & Dividends",
+        "aliases": "eli lilly,lilly,lly",
+        "description": "Major pharmaceutical company leading in metabolic/GLP-1 and oncology treatments.",
+    },
+    "COST": {
+        "name": "Costco Wholesale Corp.",
+        "category": "Blue-Chip & Dividends",
+        "aliases": "costco,cost",
+        "description": "Membership-based warehouse retailer known for consistent revenue and customer loyalty.",
+    },
+    "WMT": {
+        "name": "Walmart Inc.",
+        "category": "Blue-Chip & Dividends",
+        "aliases": "walmart,wmt",
+        "description": "World's largest retailer spanning groceries, general merchandise, and e-commerce.",
+    },
+    "JNJ": {
+        "name": "Johnson & Johnson",
+        "category": "Blue-Chip & Dividends",
+        "aliases": "johnson,jnj",
+        "description": "Defensive healthcare giant focused on pharmaceuticals and medical devices with a long dividend history.",
+    },
+    "KO": {
+        "name": "The Coca-Cola Company",
+        "category": "Blue-Chip & Dividends",
+        "aliases": "coca cola,coke,ko",
+        "description": "Global beverage leader and classic low-volatility dividend stock.",
+    },
+    "XOM": {
+        "name": "Exxon Mobil Corp.",
+        "category": "Blue-Chip & Dividends",
+        "aliases": "exxon,xom",
+        "description": "Integrated global oil, gas, and refining major.",
+    },
+    "SCHD": {
+        "name": "Schwab US Dividend Equity ETF",
+        "category": "Blue-Chip & Dividends",
+        "aliases": "dividend,dividends,schd",
+        "description": "Popular ETF holding 100 high-quality US dividend-paying companies.",
+    },
+    # --- International & European Markets ---
+    "VXUS": {
+        "name": "Vanguard Total International ETF",
+        "category": "Europe & International",
+        "aliases": "international,ex-us,vxus",
+        "description": "Covers developed and emerging stock markets outside the United States.",
+    },
+    "VGK": {
+        "name": "Vanguard FTSE Europe ETF",
+        "category": "Europe & International",
+        "aliases": "europe,european stocks,vgk",
+        "description": "Broad basket of major European companies across the UK, France, Germany, Switzerland, and the Netherlands.",
+    },
+    "EEM": {
+        "name": "iShares Emerging Markets ETF",
+        "category": "Europe & International",
+        "aliases": "emerging markets,eem",
+        "description": "Tracks large and mid-cap stocks across emerging economies (China, India, Taiwan, Korea, Brazil).",
+    },
+    "EWJ": {
+        "name": "iShares MSCI Japan ETF",
+        "category": "Europe & International",
+        "aliases": "japan,ewj",
+        "description": "Broad basket of major Japanese corporations (Toyota, Sony, Mitsubishi, etc.).",
+    },
+    "ASML.AS": {
+        "name": "ASML Holding (Amsterdam)",
+        "category": "Europe & International",
+        "aliases": "asml",
+        "description": "Dutch semiconductor equipment monopoly producing EUV lithography machines required for leading-edge AI chips.",
+    },
+    "SAP.DE": {
+        "name": "SAP SE (Germany)",
+        "category": "Europe & International",
+        "aliases": "sap",
+        "description": "Europe's largest enterprise cloud and ERP software company.",
+    },
+    "MC.PA": {
+        "name": "LVMH Moët Hennessy (Paris)",
+        "category": "Europe & International",
+        "aliases": "lvmh,louis vuitton",
+        "description": "Global luxury goods powerhouse (Louis Vuitton, Dior, Tiffany, Moët & Chandon).",
+    },
+    "NVO": {
+        "name": "Novo Nordisk (ADR)",
+        "category": "Europe & International",
+        "aliases": "novo nordisk,nvo",
+        "description": "Danish pharmaceutical leader in diabetes and weight-management therapies.",
+    },
+    # --- Bonds & Cash Equivalents ---
+    "SGOV": {
+        "name": "iShares 0–3 Month Treasury ETF",
+        "category": "Bonds & Cash",
+        "aliases": "cash,t-bills,tbills,sgov",
+        "description": "Ultra-short US Treasury bills — behaves like high-yield cash with minimal price fluctuation.",
+    },
+    "SHY": {
+        "name": "iShares 1–3 Year Treasury ETF",
+        "category": "Bonds & Cash",
+        "aliases": "short bonds,shy",
+        "description": "Short-term US government bonds offering low volatility and steady yield.",
+    },
+    "IEF": {
+        "name": "iShares 7–10 Year Treasury ETF",
+        "category": "Bonds & Cash",
+        "aliases": "10 year treasury,ief",
+        "description": "Medium-term US Treasury bonds — balances safety and interest-rate sensitivity.",
+    },
+    "TLT": {
+        "name": "iShares 20+ Year Treasury ETF",
+        "category": "Bonds & Cash",
+        "aliases": "bonds,treasury,treasuries,tlt",
+        "description": "Long-term US government Treasury bonds — rises sharply when long-term interest rates fall, but fluctuates more than short bonds.",
+    },
+    "BND": {
+        "name": "Vanguard Total Bond Market ETF",
+        "category": "Bonds & Cash",
+        "aliases": "total bond,bnd",
+        "description": "Broad investment-grade US bond market (Treasuries, mortgage-backed, and corporate bonds).",
+    },
+    "HYG": {
+        "name": "iShares High Yield Corporate Bond",
+        "category": "Bonds & Cash",
+        "aliases": "high yield,junk bonds,hyg",
+        "description": "Higher-yielding corporate credit — pays more interest than Treasuries but falls with equities during recessions.",
+    },
+    # --- Commodities & Inflation Hedges ---
+    "GLD": {
+        "name": "SPDR Gold Shares",
+        "category": "Commodities & Hedges",
+        "aliases": "gold,gld",
+        "description": "Physically backed gold ETF tracking gold bullion prices — widely used as an inflation and crisis hedge.",
+    },
+    "SLV": {
+        "name": "iShares Silver Trust",
+        "category": "Commodities & Hedges",
+        "aliases": "silver,slv",
+        "description": "Tracks physical silver prices — combines precious-metal hedge traits with industrial solar/electronics demand.",
+    },
+    "USO": {
+        "name": "United States Oil Fund",
+        "category": "Commodities & Hedges",
+        "aliases": "crude oil,uso",
+        "description": "Tracks short-term WTI crude oil futures prices.",
+    },
+    "DBC": {
+        "name": "Invesco Commodity Index ETF",
+        "category": "Commodities & Hedges",
+        "aliases": "commodities,dbc",
+        "description": "Broad basket of energy, metals, and agricultural commodities.",
+    },
+    "TIP": {
+        "name": "iShares TIPS Bond ETF",
+        "category": "Commodities & Hedges",
+        "aliases": "inflation bonds,tips,tip",
+        "description": "US Treasury Inflation-Protected Securities whose principal adjusts upward with US CPI inflation.",
+    },
+    # --- Crypto (24/7) ---
     "BTC-USD": {
         "name": "Bitcoin (USD)",
         "category": "Crypto (24/7)",
         "aliases": "bitcoin,btc,crypto,btc-usd",
         "description": "Largest decentralized cryptocurrency; trades 24/7 globally with high volatility.",
     },
+    "ETH-USD": {
+        "name": "Ethereum (USD)",
+        "category": "Crypto (24/7)",
+        "aliases": "ethereum,eth,eth-usd",
+        "description": "Leading smart-contract blockchain asset; trades 24/7 with high volatility.",
+    },
+    "SOL-USD": {
+        "name": "Solana (USD)",
+        "category": "Crypto (24/7)",
+        "aliases": "solana,sol,sol-usd",
+        "description": "High-throughput smart-contract blockchain token; trades 24/7 with very high volatility.",
+    },
+    "COIN": {
+        "name": "Coinbase Global Inc.",
+        "category": "Crypto (24/7)",
+        "aliases": "coinbase,coin",
+        "description": "Largest publicly traded US cryptocurrency exchange; moves closely with crypto market cycles.",
+    },
 }
 
 DEFAULT_UNIVERSE: list[str] = ["SPY", "QQQ", "AAPL", "MSFT", "NVDA", "GLD", "TLT", "IWM", "BTC-USD"]
+
+
+def load_custom_assets() -> dict[str, dict[str, str]]:
+    """Load user-saved custom assets from local data/custom_assets.json."""
+    if not CUSTOM_ASSETS_PATH.exists():
+        return {}
+    try:
+        raw = json.loads(CUSTOM_ASSETS_PATH.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {str(k).upper(): v for k, v in raw.items() if isinstance(v, dict)}
+    except Exception:
+        pass
+    return {}
+
+
+def save_custom_asset(
+    symbol: str,
+    name: str,
+    category: str = "My Custom Assets",
+    description: str | None = None,
+) -> None:
+    """Persist a searched or custom asset to local data/custom_assets.json."""
+    sym = symbol.strip().upper()
+    if not sym:
+        return
+    existing = load_custom_assets()
+    existing[sym] = {
+        "name": name.strip() or sym,
+        "category": category,
+        "aliases": f"{sym.lower()},{name.lower()}",
+        "description": description
+        or f"Custom added market security ({name} · {sym}). Use the research links for full fundamentals and news.",
+    }
+    CUSTOM_ASSETS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    CUSTOM_ASSETS_PATH.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+
+
+def get_full_asset_directory() -> dict[str, dict[str, str]]:
+    """Merge built-in global catalog with user-added custom assets."""
+    merged = dict(ASSET_DIRECTORY)
+    for sym, info in load_custom_assets().items():
+        if sym not in merged:
+            merged[sym] = info
+    return merged
+
+
+def search_yahoo_symbols(query: str, max_results: int = 8) -> list[dict[str, str]]:
+    """Live search across all global Yahoo Finance stocks, ETFs, indexes, bonds, and crypto."""
+    q = query.strip()
+    if not q:
+        return []
+    try:
+        res = yf.Search(q, max_results=max_results)
+        quotes = getattr(res, "quotes", None) or []
+    except Exception:
+        return []
+
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in quotes:
+        sym = str(item.get("symbol") or "").strip().upper()
+        if not sym or sym in seen:
+            continue
+        seen.add(sym)
+        name = str(item.get("shortname") or item.get("longname") or sym)
+        qtype = str(item.get("quoteType") or "EQUITY")
+        exch = str(item.get("exchDisp") or item.get("exchange") or "")
+        out.append({"symbol": sym, "name": name, "type": qtype, "exchange": exch})
+    return out
+
 
 HORIZON_PRESETS: dict[str, dict[str, object]] = {
     "Live Intraday (~3 Hours · 15m bars)": {
@@ -153,17 +512,17 @@ HORIZON_PRESETS: dict[str, dict[str, object]] = {
 
 
 def asset_name(ticker: str) -> str:
-    info = ASSET_DIRECTORY.get(ticker.upper())
+    info = get_full_asset_directory().get(ticker.upper())
     return info["name"] if info else ticker.upper()
 
 
 def asset_category(ticker: str) -> str:
-    info = ASSET_DIRECTORY.get(ticker.upper())
+    info = get_full_asset_directory().get(ticker.upper())
     return info["category"] if info else "Custom Equity / ETF"
 
 
 def asset_description(ticker: str) -> str:
-    info = ASSET_DIRECTORY.get(ticker.upper())
+    info = get_full_asset_directory().get(ticker.upper())
     if info and "description" in info:
         return info["description"]
     return f"Publicly traded market security ({ticker.upper()}). Click the research links to view full company/fund profile, holdings, and news."
@@ -244,7 +603,6 @@ def analyze_asset_behavior(ohlcv: pd.DataFrame, interval: str = "1d") -> dict[st
 
     pullback_pct = ((last_price / peak_1y) - 1.0) * 100.0
 
-    # Trend classification
     if last_price > ma50 and ma50 > ma200 and ret_1m > 0:
         trend = "Strong Uptrend"
         trend_detail = "Trading above both its 50-bar medium-term and 200-bar long-term averages with positive momentum."
@@ -258,7 +616,6 @@ def analyze_asset_behavior(ohlcv: pd.DataFrame, interval: str = "1d") -> dict[st
         trend = "Sideways / Choppy"
         trend_detail = "Oscillating without a dominant directional trend; whipsaw risk is elevated."
 
-    # Volatility / behavior classification
     if ann_vol < 15.0:
         risk_label = "Low Volatility"
         risk_color = "#10B981"
@@ -372,9 +729,7 @@ def scan_assets_with_timesfm(
         proj_pct = ((end_mid / last_p) - 1.0) * 100.0
         lo_pct = ((end_lo / last_p) - 1.0) * 100.0
         hi_pct = ((end_hi / last_p) - 1.0) * 100.0
-        upside_downside = (
-            max(hi_pct, 0.01) / max(abs(min(lo_pct, -0.01)), 0.01)
-        )
+        upside_downside = max(hi_pct, 0.01) / max(abs(min(lo_pct, -0.01)), 0.01)
 
         rows.append(
             {
@@ -466,46 +821,38 @@ def simulate_portfolio_scenario(
         ret_series[sym] = lr
         contexts.append(lr.to_numpy(dtype=np.float32)[-512:])
 
-    # Run TimesFM 2.5 in one GPU batch to get per-asset daily drift & calibrated dispersion
     fc = forecaster.predict_batch(contexts=contexts, horizon=horizon_days)
 
-    # Empirical cross-asset correlation matrix from trailing 252 overlapping trading days
     aligned_rets = pd.DataFrame(ret_series).dropna().tail(252)
     if len(aligned_rets) >= 20 and len(tickers) > 1:
         corr = aligned_rets[tickers].corr().to_numpy(dtype=np.float64)
         corr = np.nan_to_num(corr, nan=0.0)
         np.fill_diagonal(corr, 1.0)
-        # Ensure positive semi-definite
         eigvals, eigvecs = np.linalg.eigh(corr)
         eigvals = np.maximum(eigvals, 1e-6)
         chol = eigvecs @ np.diag(np.sqrt(eigvals))
     else:
         chol = np.eye(len(tickers), dtype=np.float64)
 
-    # Daily log-return mean & std inferred from TimesFM point and 10%-90% interval (z_0.90 = 1.28155)
     z90 = 1.2815515655446004
     daily_drift_shift = (annual_drift_shift_pct / 100.0) / 252.0
-    mu_mat = fc.point + daily_drift_shift  # shape (N_assets, H)
+    mu_mat = fc.point + daily_drift_shift
     sigma_mat = ((fc.quantiles[:, :, 8] - fc.quantiles[:, :, 0]) / (2.0 * z90)) * float(volatility_multiplier)
     sigma_mat = np.maximum(sigma_mat, 1e-5)
 
     w_vec = np.asarray([norm_w[t] for t in tickers], dtype=np.float64)
     rng = np.random.default_rng(seed)
 
-    # Generate correlated normal innovations: (n_paths, horizon_days, n_assets)
     z_indep = rng.standard_normal((n_paths, horizon_days, len(tickers)))
     z_corr = np.einsum("ijk,lk->ijl", z_indep, chol)
 
-    # Asset daily log returns -> simple returns -> portfolio daily simple returns
     asset_log_rets = mu_mat.T[None, :, :] + sigma_mat.T[None, :, :] * z_corr
     asset_simple_rets = np.expm1(np.clip(asset_log_rets, -0.5, 0.5))
     port_simple_rets = np.einsum("ijk,k->ij", asset_simple_rets, w_vec)
 
-    # Apply optional immediate day-1 market shock
     if immediate_shock_pct != 0.0:
         port_simple_rets[:, 0] = (1.0 + port_simple_rets[:, 0]) * (1.0 + immediate_shock_pct / 100.0) - 1.0
 
-    # Simulate portfolio dollar trajectories (with optional DCA & stop-loss guardrail)
     values = np.zeros((n_paths, horizon_days + 1), dtype=np.float64)
     values[:, 0] = starting_capital
     peaks = np.full(n_paths, starting_capital, dtype=np.float64)

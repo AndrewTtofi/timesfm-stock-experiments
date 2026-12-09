@@ -8,11 +8,11 @@ import numpy as np
 import pandas as pd
 
 from app.analytics import (
-    ASSET_DIRECTORY,
     DEFAULT_UNIVERSE,
     analyze_asset_behavior,
     asset_name,
     compute_implied_price_cone,
+    get_full_asset_directory,
     plain_stance,
     scan_assets_with_timesfm,
 )
@@ -53,8 +53,8 @@ def _extract_tickers(question: str) -> list[str]:
     q_lower = question.lower()
     found: list[str] = []
 
-    # 1. Match known aliases & names
-    for sym, info in ASSET_DIRECTORY.items():
+    # 1. Match known aliases & names (built-in + user-saved custom assets)
+    for sym, info in get_full_asset_directory().items():
         aliases = [a.strip() for a in info["aliases"].split(",")] + [info["name"].lower()]
         for alias in aliases:
             if alias and re.search(rf"\b{re.escape(alias)}\b", q_lower):
