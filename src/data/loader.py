@@ -86,6 +86,7 @@ def fetch_live_ohlcv(
     interval: str = "5m",
     period: str | None = None,
     auto_adjust: bool = True,
+    prepost: bool = False,
 ) -> pd.DataFrame:
     """Fetch fresh intraday or daily OHLCV bars directly from Yahoo Finance (no disk cache)."""
     use_period = period or _INTRADAY_PERIOD_MAP.get(interval, "60d")
@@ -94,6 +95,7 @@ def fetch_live_ohlcv(
         period=use_period,
         interval=interval,
         auto_adjust=auto_adjust,
+        prepost=prepost,
         progress=False,
         threads=False,
     )
