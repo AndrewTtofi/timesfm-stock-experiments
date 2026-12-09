@@ -19,6 +19,7 @@ from src.trading.live_tracker import (
     mark_derivatives_position_live,
 )
 from src.trading.paper_broker import LocalPaperBroker
+from src.trading.plain_english import explain_position_eli5
 
 OUTPUTS_ROOT = Path("outputs")
 
@@ -179,6 +180,29 @@ def _render_paper_deriv_detail(item: dict[str, object], key_prefix: str) -> None
     targ_v = raw.get("target_level")
     stop_txt = f"${float(stop_v):,.2f}" if (stop_v is not None and pd.notna(stop_v)) else "—"
     targ_txt = f"${float(targ_v):,.2f}" if (targ_v is not None and pd.notna(targ_v)) else "—"
+    eli5_txt = explain_position_eli5(
+        ticker=str(raw.get("ticker", "")),
+        invested=out.invested,
+        current_value=out.current_value,
+        pnl_dollars=out.pnl_dollars,
+        pnl_pct=out.pnl_pct,
+        opened_str=created_s,
+        direction=str(raw.get("direction", "LONG")),
+        max_loss=float(ml) if (ml is not None and pd.notna(ml)) else None,
+        max_profit=float(mp) if (mp is not None and pd.notna(mp)) else None,
+        status=status_s,
+    )
+    eli5_html = "".join(f"<b>{p}</b>" if i % 2 == 1 else p for i, p in enumerate(html.escape(eli5_txt).split("**")))
+
+    st.markdown(
+        f"""
+        <div style="background:#0A1B1A; border:1px solid rgba(16,185,129,0.45); border-radius:10px; padding:11px 14px; margin-bottom:10px; font-size:0.89rem; color:#ECFDF5;">
+          <div style="color:#34D399; font-weight:700; font-size:0.80rem; text-transform:uppercase; letter-spacing:0.04em; margin-bottom:4px;">In Plain English (Simple Summary)</div>
+          <div>{eli5_html}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
     st.markdown(
         f"""
@@ -280,6 +304,26 @@ def _render_paper_stock_detail(item: dict[str, object], key_prefix: str) -> None
     age_s = _relative_age(str(item["created_at"]))
     stop_v = float(raw.get("stop_loss") or 0.0)
     targ_v = float(raw.get("take_profit") or 0.0)
+    eli5_txt = explain_position_eli5(
+        ticker=sym,
+        invested=invested,
+        current_value=cur_val,
+        pnl_dollars=pnl,
+        pnl_pct=pnl_pct,
+        opened_str=created_s or "recently",
+        direction="LONG",
+        status="OPEN",
+    )
+    eli5_html = "".join(f"<b>{p}</b>" if i % 2 == 1 else p for i, p in enumerate(html.escape(eli5_txt).split("**")))
+    st.markdown(
+        f"""
+        <div style="background:#0A1B1A; border:1px solid rgba(16,185,129,0.45); border-radius:10px; padding:11px 14px; margin-bottom:10px; font-size:0.89rem; color:#ECFDF5;">
+          <div style="color:#34D399; font-weight:700; font-size:0.80rem; text-transform:uppercase; letter-spacing:0.04em; margin-bottom:4px;">In Plain English (Simple Summary)</div>
+          <div>{eli5_html}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
     st.markdown(
         f"""

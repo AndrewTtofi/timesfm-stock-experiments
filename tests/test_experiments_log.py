@@ -80,3 +80,23 @@ def test_live_tracker_option_leg_parser_and_closed_pnl() -> None:
     assert closed.current_value == 539.0
     assert closed.pnl_dollars == 120.0
     assert abs(closed.pnl_pct - 28.64) < 0.05
+
+
+def test_explain_position_eli5_outputs_plain_english() -> None:
+    from src.trading.plain_english import explain_position_eli5
+
+    msg = explain_position_eli5(
+        ticker="NVDA",
+        invested=419.0,
+        current_value=500.0,
+        pnl_dollars=81.0,
+        pnl_pct=19.3,
+        opened_str="2026-12-09 12:00 UTC",
+        direction="Bearish",
+        max_loss=419.0,
+        max_profit=581.0,
+    )
+    assert "NVDA" in msg
+    assert "$419.00" in msg
+    assert "go DOWN" in msg
+    assert "winning so far" in msg

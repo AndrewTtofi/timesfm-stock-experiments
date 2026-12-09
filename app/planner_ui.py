@@ -26,6 +26,11 @@ from src.trading.derivatives_planner import (
     generate_three_options_plans,
 )
 from src.trading.paper_broker import LocalPaperBroker
+from src.trading.plain_english import (
+    explain_futures_plan_eli5,
+    explain_options_plan_eli5,
+    explain_stock_plan_eli5,
+)
 from src.trading.planner import (
     TIMELINE_MAP,
     PlannerInputs,
@@ -66,6 +71,46 @@ def _is_deriv_plan_adopted(asset_type: str, plan_title: str, tickers: list[str])
         return False
     open_syms = set(sub["ticker"].astype(str).str.upper().tolist())
     return all(t.strip().upper() in open_syms for t in tickers if t and t.strip())
+
+
+def _render_eli5_card(title: str, eli5: dict[str, object], broker_label: str = "Exact Words / Order Ticket") -> None:
+    """Render an ultra-clear, zero-jargon Explain-Like-I'm-5 action box."""
+    def _bold_md(text: str) -> str:
+        safe = html.escape(text)
+        parts = safe.split("**")
+        return "".join(f"<b>{p}</b>" if i % 2 == 1 else p for i, p in enumerate(parts))
+
+    steps_html = "".join(f"<li>{_bold_md(str(s))}</li>" for s in eli5.get("steps", []))  # type: ignore[union-attr]
+    out_html = "".join(f"<li>{_bold_md(str(o))}</li>" for o in eli5.get("outcomes", []))  # type: ignore[union-attr]
+
+    broker_section = ""
+    if eli5.get("broker_lines"):
+        b_items = "".join(f"<li>{_bold_md(str(b))}</li>" for b in eli5["broker_lines"])  # type: ignore[index]
+        broker_section = f'<div style="background:#09141C; border:1px solid #1E3A5F; border-radius:8px; padding:10px 12px; margin-top:8px;"><b>{html.escape(broker_label)} (What to Click / Say):</b><ul style="margin:4px 0 0 18px;">{b_items}</ul></div>'
+    elif eli5.get("exact_words"):
+        broker_section = f'<div style="background:#09141C; border:1px solid #1E3A5F; border-radius:8px; padding:10px 12px; margin-top:8px;"><b>{html.escape(broker_label)} (What to Click / Say):</b> {_bold_md(str(eli5["exact_words"]))}</div>'
+
+    st.markdown(
+        f"""
+        <div class="exec-card" style="border-left-color:#10B981; background:#0D1724; margin: 10px 0 14px 0;">
+          <h4 style="margin-bottom:6px; color:#34D399;">Simple Plain-English Guide (Explain Like I'm 5) — {html.escape(title)}</h4>
+          <p style="font-size:0.93rem; color:#F1F5F9; margin-bottom:8px;"><b>In 1 Sentence:</b> {_bold_md(str(eli5['one_liner']))}</p>
+          <div style="display:grid; grid-template-columns: 1.25fr 1fr; gap:14px; font-size:0.87rem;">
+            <div>
+              <b>What You Actually Do (Step by Step):</b>
+              <ul style="margin:4px 0 0 18px;">{steps_html}</ul>
+            </div>
+            <div>
+              <b>What Could Happen (Real Dollars):</b>
+              <ul style="margin:4px 0 0 18px;">{out_html}</ul>
+            </div>
+          </div>
+          {broker_section}
+          <div style="margin-top:8px; font-size:0.84rem; color:#94A3B8;"><b>Golden Rule:</b> {_bold_md(str(eli5['simple_rule']))}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def _hydrate_planner_session() -> None:
@@ -704,6 +749,8 @@ def _render_stocks_planner(
         except Exception as exc:
             st.error(f"Discord post failed: {exc}")
 
+    _render_eli5_card(chosen.title, explain_stock_plan_eli5(chosen, last_inputs), broker_label="How to Buy This")
+
     st.markdown(f"**Execution Plan & Rules for {chosen.title}:**")
     st.markdown(f"- **Entry Guidance:** {chosen.entry_advice}")
     st.markdown(f"- **Ongoing Management:** {chosen.rebalance_advice}")
@@ -1065,6 +1112,8 @@ def _render_options_planner(
             f"✓ Underlying forecasts for **{chosen.title}** are locked in your **Live Prediction Ledger** (auto-grades on **{opt_target_d}** in **Model Track Record**)."
         )
 
+    _render_eli5_card(chosen.title, explain_options_plan_eli5(chosen), broker_label="Exact Broker Order Ticket")
+
     st.markdown(f"**Execution & OptionsANIMAL Management Rules for {chosen.title}:**")
     st.markdown(f"- **Entry:** {chosen.entry_advice}")
     st.markdown(f"- **Exit / Adjustment:** {chosen.exit_advice}")
@@ -1410,6 +1459,8 @@ def _render_futures_planner(
         st.caption(
             f"✓ Futures forecasts for **{chosen.title}** are locked in your **Live Prediction Ledger** (auto-grades on **{fut_target_d}** in **Model Track Record**)."
         )
+
+    _render_eli5_card(chosen.title, explain_futures_plan_eli5(chosen), broker_label="Exact Broker Order Ticket")
 
     st.markdown(f"**Execution & Risk Management Rules for {chosen.title}:**")
     st.markdown(f"- **Entry:** {chosen.entry_advice}")
