@@ -17,6 +17,7 @@ from app.analytics import (
     asset_links,
     asset_name,
     compute_implied_price_cone,
+    get_full_asset_directory,
 )
 from app.charts import (
     BG_PAPER,
@@ -170,14 +171,25 @@ def render_options_tab(
         help="Compares how big a price move the live options market is pricing in against TimesFM 2.5's calibrated 80% expected price cone, and lets you simulate common defined-risk options strategies in plain dollars.",
     )
 
-    c1, c2, c3 = st.columns([1.4, 1.4, 1.8])
+    full_dir = get_full_asset_directory()
+    # Include all US-listed stocks & ETFs from the 60+ asset library + user-added custom assets
+    optionable_options = [
+        sym
+        for sym in full_dir.keys()
+        if not sym.endswith(("-USD", ".AS", ".DE", ".PA"))
+    ]
+    if not optionable_options:
+        optionable_options = list(OPTIONABLE_PRESETS)
+
+    c1, c2, c3 = st.columns([1.8, 1.2, 1.6])
     with c1:
         preset_sym = st.selectbox(
-            "Select Optionable Asset",
-            OPTIONABLE_PRESETS,
+            f"Select Optionable Asset ({len(optionable_options)} available)",
+            optionable_options,
             index=0,
+            format_func=lambda s: f"{s} — {full_dir[s]['name']} ({full_dir[s]['category']})" if s in full_dir else s,
             key="opt_preset",
-            help="Liquid US stocks and ETFs with active options chains.",
+            help="All US-listed stocks and ETFs from your asset library (including any custom tickers you added). Spot crypto pairs and non-US European tickers are excluded here because Yahoo Finance only lists US equity/ETF option chains.",
         )
     with c2:
         custom_sym = st.text_input(
