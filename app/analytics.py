@@ -9,21 +9,96 @@ from src.data.loader import fetch_live_ohlcv
 from src.models.timesfm_2p5 import TimesFM2p5Forecaster
 
 ASSET_DIRECTORY: dict[str, dict[str, str]] = {
-    "SPY": {"name": "S&P 500 ETF", "category": "US Broad Market", "aliases": "s&p,sp500,s&p 500,us market,spy"},
-    "QQQ": {"name": "Nasdaq 100 ETF", "category": "US Tech Index", "aliases": "nasdaq,tech,qqq"},
-    "IWM": {"name": "Russell 2000 ETF", "category": "US Small Caps", "aliases": "russell,small cap,small caps,iwm"},
-    "AAPL": {"name": "Apple Inc.", "category": "Mega-Cap Tech", "aliases": "apple,aapl"},
-    "MSFT": {"name": "Microsoft Corp.", "category": "Mega-Cap Tech", "aliases": "microsoft,msft"},
-    "NVDA": {"name": "NVIDIA Corp.", "category": "Semiconductors / AI", "aliases": "nvidia,nvda,chips"},
-    "AMZN": {"name": "Amazon.com Inc.", "category": "Mega-Cap Tech", "aliases": "amazon,amzn"},
-    "GOOGL": {"name": "Alphabet Inc.", "category": "Mega-Cap Tech", "aliases": "google,alphabet,googl,goog"},
-    "META": {"name": "Meta Platforms", "category": "Mega-Cap Tech", "aliases": "meta,facebook"},
-    "TSLA": {"name": "Tesla Inc.", "category": "Automotive / EV", "aliases": "tesla,tsla"},
-    "GLD": {"name": "SPDR Gold Shares", "category": "Commodities / Hedge", "aliases": "gold,gld"},
-    "TLT": {"name": "20+ Yr US Treasuries", "category": "Bonds / Defensive", "aliases": "bonds,treasury,treasuries,tlt"},
-    "XLE": {"name": "Energy Select ETF", "category": "Energy Sector", "aliases": "energy,oil,xle"},
-    "XLF": {"name": "Financial Select ETF", "category": "Financials Sector", "aliases": "banks,financials,xlf"},
-    "BTC-USD": {"name": "Bitcoin (USD)", "category": "Crypto (24/7)", "aliases": "bitcoin,btc,crypto,btc-usd"},
+    "SPY": {
+        "name": "S&P 500 ETF",
+        "category": "US Broad Market",
+        "aliases": "s&p,sp500,s&p 500,us market,spy",
+        "description": "Tracks the 500 largest US public companies (Apple, Microsoft, Nvidia, Amazon, etc.) — the primary benchmark for the overall US stock market.",
+    },
+    "QQQ": {
+        "name": "Nasdaq 100 ETF",
+        "category": "US Tech Index",
+        "aliases": "nasdaq,tech,qqq",
+        "description": "Tracks the 100 largest non-financial companies on the Nasdaq — heavily concentrated in major US technology and AI leaders.",
+    },
+    "IWM": {
+        "name": "Russell 2000 ETF",
+        "category": "US Small Caps",
+        "aliases": "russell,small cap,small caps,iwm",
+        "description": "Tracks 2,000 smaller US companies — tends to swing more than large caps and is sensitive to US economic growth and interest rates.",
+    },
+    "AAPL": {
+        "name": "Apple Inc.",
+        "category": "Mega-Cap Tech",
+        "aliases": "apple,aapl",
+        "description": "Global consumer technology giant behind iPhone, Mac, iPad, and Apple Services.",
+    },
+    "MSFT": {
+        "name": "Microsoft Corp.",
+        "category": "Mega-Cap Tech",
+        "aliases": "microsoft,msft",
+        "description": "Enterprise software, Azure cloud infrastructure, and AI leader.",
+    },
+    "NVDA": {
+        "name": "NVIDIA Corp.",
+        "category": "Semiconductors / AI",
+        "aliases": "nvidia,nvda,chips",
+        "description": "Leading designer of AI data-center GPUs and accelerated computing chips; high growth with higher price swings.",
+    },
+    "AMZN": {
+        "name": "Amazon.com Inc.",
+        "category": "Mega-Cap Tech",
+        "aliases": "amazon,amzn",
+        "description": "Global e-commerce and AWS cloud computing leader.",
+    },
+    "GOOGL": {
+        "name": "Alphabet Inc.",
+        "category": "Mega-Cap Tech",
+        "aliases": "google,alphabet,googl,goog",
+        "description": "Parent company of Google Search, YouTube, Android, and Google Cloud.",
+    },
+    "META": {
+        "name": "Meta Platforms",
+        "category": "Mega-Cap Tech",
+        "aliases": "meta,facebook",
+        "description": "Parent company of Facebook, Instagram, WhatsApp, and AI/VR platforms.",
+    },
+    "TSLA": {
+        "name": "Tesla Inc.",
+        "category": "Automotive / EV",
+        "aliases": "tesla,tsla",
+        "description": "Electric vehicle, battery storage, and autonomy/robotics company; historically very volatile.",
+    },
+    "GLD": {
+        "name": "SPDR Gold Shares",
+        "category": "Commodities / Hedge",
+        "aliases": "gold,gld",
+        "description": "Physically backed gold ETF tracking gold bullion prices — commonly used as an inflation and market-stress hedge.",
+    },
+    "TLT": {
+        "name": "20+ Yr US Treasuries",
+        "category": "Bonds / Defensive",
+        "aliases": "bonds,treasury,treasuries,tlt",
+        "description": "Long-term US government Treasury bonds — typically benefits when interest rates fall or investors seek safety.",
+    },
+    "XLE": {
+        "name": "Energy Select ETF",
+        "category": "Energy Sector",
+        "aliases": "energy,oil,xle",
+        "description": "Basket of major US oil, gas, and energy companies (ExxonMobil, Chevron, etc.).",
+    },
+    "XLF": {
+        "name": "Financial Select ETF",
+        "category": "Financials Sector",
+        "aliases": "banks,financials,xlf",
+        "description": "Basket of major US banks, insurers, and financial firms (JPMorgan, Berkshire, Visa, etc.).",
+    },
+    "BTC-USD": {
+        "name": "Bitcoin (USD)",
+        "category": "Crypto (24/7)",
+        "aliases": "bitcoin,btc,crypto,btc-usd",
+        "description": "Largest decentralized cryptocurrency; trades 24/7 globally with high volatility.",
+    },
 }
 
 DEFAULT_UNIVERSE: list[str] = ["SPY", "QQQ", "AAPL", "MSFT", "NVDA", "GLD", "TLT", "IWM", "BTC-USD"]
@@ -85,6 +160,24 @@ def asset_name(ticker: str) -> str:
 def asset_category(ticker: str) -> str:
     info = ASSET_DIRECTORY.get(ticker.upper())
     return info["category"] if info else "Custom Equity / ETF"
+
+
+def asset_description(ticker: str) -> str:
+    info = ASSET_DIRECTORY.get(ticker.upper())
+    if info and "description" in info:
+        return info["description"]
+    return f"Publicly traded market security ({ticker.upper()}). Click the research links to view full company/fund profile, holdings, and news."
+
+
+def asset_links(ticker: str) -> dict[str, str]:
+    """Return direct external research URLs for any Yahoo Finance ticker."""
+    sym = ticker.strip().upper()
+    tv_sym = sym.replace("-USD", "USD").replace("^", "")
+    return {
+        "yahoo": f"https://finance.yahoo.com/quote/{sym}/",
+        "google": f"https://www.google.com/finance/?q={sym}",
+        "tradingview": f"https://www.tradingview.com/symbols/{tv_sym}/",
+    }
 
 
 def compute_implied_price_cone(
@@ -287,6 +380,8 @@ def scan_assets_with_timesfm(
             {
                 "Ticker": sym_u,
                 "Name": asset_name(sym_u),
+                "What Is It?": asset_description(sym_u),
+                "Research": asset_links(sym_u)["yahoo"],
                 "Category": asset_category(sym_u),
                 "Latest Bar": pd.Timestamp(beh["last_ts"]).strftime("%Y-%m-%d %H:%M") if interval != "1d" else pd.Timestamp(beh["last_ts"]).strftime("%Y-%m-%d"),
                 "Current Price ($)": round(last_p, 2),

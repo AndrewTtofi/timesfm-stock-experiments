@@ -46,6 +46,7 @@ class QueryAnswer:
     focus_horizon: int = 20
     scatter_df: pd.DataFrame | None = None
     horizon_label: str = "Next ~1 Month"
+    recommended_tickers: list[str] | None = None
 
 
 def _extract_tickers(question: str) -> list[str]:
@@ -161,6 +162,7 @@ def answer_market_question(
                 bullet_points=bullets,
                 caveat="Historical backtests never guarantee future performance, especially during unprecedented macro shocks.",
                 table=clean_tbl,
+                recommended_tickers=list(clean_tbl["Ticker"].unique()),
             )
 
     # Intent 2: Broad scan — safest / calmest / best upside / dips / where to invest
@@ -222,9 +224,10 @@ def answer_market_question(
             "Click into **Scenario Studio** to test a custom dollar allocation across your favorites before making any decision.",
         ]
         show_cols = [
-            "Ticker", "Name", "Current Price ($)", "Trend", "Risk Level",
+            "Ticker", "Name", "Research", "Current Price ($)", "Trend", "Risk Level",
             "Projected Move (%)", "80% Likely Range", "6M Return (%)", "From Peak", "Stance",
         ]
+        top_recs = list(ranked["Ticker"].head(3))
         return QueryAnswer(
             headline=headline,
             direct_answer=direct,
@@ -233,6 +236,7 @@ def answer_market_question(
             table=ranked[show_cols],
             scatter_df=ranked,
             horizon_label=h_label,
+            recommended_tickers=top_recs,
         )
 
     # Intent 3: Multi-ticker comparison (2+ tickers explicitly mentioned)
@@ -266,7 +270,7 @@ def answer_market_question(
             )
 
         show_cols = [
-            "Ticker", "Name", "Current Price ($)", "Trend", "Risk Level",
+            "Ticker", "Name", "Research", "Current Price ($)", "Trend", "Risk Level",
             "Projected Move (%)", "80% Likely Range", "1M Return (%)", "6M Return (%)", "Stance",
         ]
         return QueryAnswer(
@@ -281,6 +285,7 @@ def answer_market_question(
             table=scan_df[show_cols],
             scatter_df=scan_df,
             horizon_label=h_label,
+            recommended_tickers=list(scan_df["Ticker"]),
         )
 
     # Intent 4: Single-ticker deep direct answer (both short-term and long-term perspective!)
@@ -348,4 +353,5 @@ def answer_market_question(
         focus_interval=interval,
         focus_horizon=horizon,
         horizon_label=h_label,
+        recommended_tickers=[sym],
     )

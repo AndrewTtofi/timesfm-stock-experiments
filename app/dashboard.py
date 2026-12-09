@@ -18,6 +18,8 @@ from app.analytics import (
     HORIZON_PRESETS,
     PortfolioScenarioResult,
     analyze_asset_behavior,
+    asset_description,
+    asset_links,
     asset_name,
     compute_implied_price_cone,
     historical_crisis_replay,
@@ -151,6 +153,34 @@ CUSTOM_CSS = """
   .exec-card h4 { margin: 0 0 8px 0; color: #F8FAFC; font-size: 1.08rem; display: flex; align-items: center; flex-wrap: wrap; }
   .exec-card p { margin: 0 0 10px 0; color: #CBD5E1; line-height: 1.55; font-size: 0.96rem; }
   .exec-card ul { margin: 6px 0 6px 0; padding-left: 20px; color: #CBD5E1; line-height: 1.6; font-size: 0.93rem; }
+  .asset-links-box {
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid #1F2937;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .asset-link-row {
+    background: #0B1220;
+    border: 1px solid #1E293B;
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-size: 0.86rem;
+    color: #CBD5E1;
+    line-height: 1.45;
+  }
+  .asset-link-row a {
+    color: #38BDF8;
+    text-decoration: none;
+    font-weight: 600;
+    margin-left: 8px;
+    white-space: nowrap;
+  }
+  .asset-link-row a:hover {
+    color: #10B981;
+    text-decoration: underline;
+  }
   .exec-caveat { color: #94A3B8; font-size: 0.82rem; margin-top: 10px; border-top: 1px solid #1F2937; padding-top: 8px; }
   .guide-box {
     background: #0F172A;
@@ -189,11 +219,39 @@ def section_title(title: str, help_text: str) -> None:
     )
 
 
+def render_asset_reference_html(tickers: list[str], heading: str = "What are these assets? (Click to research)") -> str:
+    """Build a compact plain-English explainer + clickable research links for recommended tickers."""
+    unique_syms = list(dict.fromkeys(t.strip().upper() for t in tickers if t and t.strip()))
+    if not unique_syms:
+        return ""
+    rows = []
+    for sym in unique_syms[:6]:
+        links = asset_links(sym)
+        desc = html.escape(asset_description(sym))
+        name = html.escape(asset_name(sym))
+        rows.append(
+            f'<div class="asset-link-row">'
+            f'<b>{html.escape(sym)}</b> ({name}) — {desc}'
+            f' <a href="{links["yahoo"]}" target="_blank" rel="noopener noreferrer">Yahoo Finance ↗</a>'
+            f' <a href="{links["google"]}" target="_blank" rel="noopener noreferrer">Google Finance ↗</a>'
+            f' <a href="{links["tradingview"]}" target="_blank" rel="noopener noreferrer">TradingView ↗</a>'
+            f'</div>'
+        )
+    return (
+        f'<div class="asset-links-box">'
+        f'<div style="font-size:0.82rem; font-weight:600; color:#94A3B8;">{html.escape(heading)}</div>'
+        + "".join(rows)
+        + "</div>"
+    )
+
+
 def column_help_config(columns: list[str]) -> dict[str, st.column_config.Column]:
     """Attach plain-English hover (i) explanations to every table column header."""
     descriptions: dict[str, str] = {
         "Ticker": "Market symbol used on exchanges (e.g., SPY = S&P 500 ETF, AAPL = Apple).",
         "Name": "Full asset or fund name.",
+        "What Is It?": "Plain-English summary of what this stock, ETF, or asset actually represents.",
+        "Research": "Click to open this asset's official profile, news, holdings, and financials on Yahoo Finance.",
         "Category": "Asset class or market sector (broad index, tech, bonds, gold, crypto).",
         "Latest Bar": "Timestamp of the most recent price bar returned by Yahoo Finance.",
         "Current Price ($)": "Most recent closing/traded price in USD.",
@@ -249,11 +307,17 @@ def column_help_config(columns: list[str]) -> dict[str, st.column_config.Column]
         "bh_ann_sharpe": "Buy & Hold annualized Sharpe ratio over the same period.",
         "bh_max_drawdown": "Buy & Hold worst peak-to-trough crash over the same period.",
     }
-    return {
-        col: st.column_config.Column(col, help=descriptions[col])
-        for col in columns
-        if col in descriptions
-    }
+    cfg_map: dict[str, st.column_config.Column] = {}
+    for col in columns:
+        if col == "Research":
+            cfg_map[col] = st.column_config.LinkColumn(
+                "Research",
+                help=descriptions["Research"],
+                display_text="Yahoo Finance ↗",
+            )
+        elif col in descriptions:
+            cfg_map[col] = st.column_config.Column(col, help=descriptions[col])
+    return cfg_map
 
 
 @st.cache_resource(show_spinner="Loading Google TimesFM 2.5 onto GPU...")
@@ -403,6 +467,7 @@ def render_ask_and_query_tab(prepost: bool) -> None:
             return "".join(f"<b>{p}</b>" if idx % 2 == 1 else p for idx, p in enumerate(parts))
 
         bullets_html = "".join(f"<li>{_md_bold(b)}</li>" for b in ans.bullet_points)
+        links_html = render_asset_reference_html(ans.recommended_tickers or [], heading="About the featured assets (click to research further)")
         answer_tip = "This direct answer is computed live from real Yahoo Finance prices and Google TimesFM 2.5 probabilistic forecasts — no hardcoded or simulated numbers."
         st.markdown(
             f"""
@@ -410,6 +475,7 @@ def render_ask_and_query_tab(prepost: bool) -> None:
               <h4>{html.escape(ans.headline)}{info_icon_html(answer_tip)}</h4>
               <p>{_md_bold(ans.direct_answer)}</p>
               <ul>{bullets_html}</ul>
+              {links_html}
               <div class="exec-caveat">Note: {html.escape(ans.caveat)}</div>
             </div>
             """,
@@ -570,7 +636,7 @@ def render_ask_and_query_tab(prepost: bool) -> None:
 
             st.success(f"Matched **{len(filtered)}** of {len(df_scan)} queried assets.")
             cols = [
-                "Ticker", "Name", "Category", "Latest Bar", "Current Price ($)",
+                "Ticker", "Name", "What Is It?", "Research", "Category", "Latest Bar", "Current Price ($)",
                 "Trend", "Risk Level", "Annual Risk (%)", "Projected Move (%)",
                 "80% Likely Range", "Reward/Risk Ratio", "6M Return (%)", "From Peak", "Stance",
             ]
@@ -699,7 +765,7 @@ def render_market_overview_tab(prepost: bool) -> None:
             "Hover over any column header's (i) icon to see its definition, or click a column header to sort.",
         )
         cols = [
-            "Ticker", "Name", "Latest Bar", "Current Price ($)", "Last Move (%)",
+            "Ticker", "Name", "What Is It?", "Research", "Latest Bar", "Current Price ($)", "Last Move (%)",
             "Trend", "Risk Level", "Projected Move (%)", "80% Likely Range",
             "1M Return (%)", "6M Return (%)", "From Peak", "Stance",
         ]
@@ -800,6 +866,7 @@ def render_deep_dive_tab(prepost: bool) -> None:
             latest_bar = pd.Timestamp(beh["last_ts"]).strftime("%Y-%m-%d %H:%M") if preset["interval"] != "1d" else pd.Timestamp(beh["last_ts"]).strftime("%Y-%m-%d")
 
             brief_tip = "Plain-English synthesis combining moving-average trend structure, 20-day realized volatility, distance from 1-year highs, and TimesFM 2.5's probabilistic forecast."
+            dd_links_html = render_asset_reference_html([ticker], heading="What is this asset? (External research links)")
             st.markdown(
                 f"""
                 <div class="exec-card" style="border-left-color:{beh['risk_color']};">
@@ -813,6 +880,7 @@ def render_deep_dive_tab(prepost: bool) -> None:
                     <li><b>TimesFM Projection ({preset['short_label']}):</b> Middle estimate <b>${end_mid:,.2f} ({proj_pct:+.2f}%)</b>;
                         80% expected range <b>${end_lo:,.2f} ({lo_pct:+.1f}%)</b> to <b>${end_hi:,.2f} ({hi_pct:+.1f}%)</b>.</li>
                   </ul>
+                  {dd_links_html}
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -1152,6 +1220,7 @@ def render_scenario_studio_tab() -> None:
         net_hi = res.upside_90_final - res.total_contributed
 
         sc_tip = "Based on 1,500 correlated Monte Carlo paths whose daily drift and volatility come from TimesFM 2.5's live forecast plus your custom stress sliders."
+        sc_links_html = render_asset_reference_html(list(res.weights.keys()), heading="Assets in this portfolio (click to research)")
         st.markdown(
             f"""
             <div class="exec-card">
@@ -1162,6 +1231,7 @@ def render_scenario_studio_tab() -> None:
                  <b>{res.prob_profit:.0f}%</b> modeled probability of finishing above your total contributions.
                  In a bad 1-in-10 scenario, value finishes near <b>${res.downside_10_final:,.0f} ({net_lo:+,.0f})</b>;
                  in a strong 9-in-10 scenario, it reaches <b>${res.upside_90_final:,.0f} ({net_hi:+,.0f})</b>.</p>
+              {sc_links_html}
             </div>
             """,
             unsafe_allow_html=True,
