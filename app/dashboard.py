@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import json
 import time
 from datetime import datetime, timezone
@@ -59,7 +60,9 @@ CUSTOM_CSS = """
   .block-container { padding-top: 1.4rem; padding-bottom: 2.5rem; max-width: 1420px; }
   h1, h2, h3 { letter-spacing: -0.02em; font-weight: 650; }
   .pill {
-    display: inline-block;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     padding: 5px 12px;
     border-radius: 999px;
     font-size: 0.78rem;
@@ -71,6 +74,72 @@ CUSTOM_CSS = """
   .pill-green { border-color: rgba(16,185,129,0.5); color: #10B981; }
   .pill-blue { border-color: rgba(56,189,248,0.5); color: #38BDF8; }
   .pill-amber { border-color: rgba(245,158,11,0.5); color: #F59E0B; }
+
+  /* Reusable small hoverable (i) info icon */
+  .info-i {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    border: 1px solid #64748B;
+    color: #94A3B8;
+    font-size: 10px;
+    font-weight: 700;
+    font-style: normal;
+    cursor: help;
+    margin-left: 6px;
+    vertical-align: middle;
+    transition: border-color 0.15s, color 0.15s;
+  }
+  .info-i:hover {
+    border-color: #10B981;
+    color: #10B981;
+  }
+  .info-i::after {
+    content: attr(data-tip);
+    position: absolute;
+    bottom: calc(100% + 8px);
+    left: 50%;
+    transform: translateX(-50%);
+    width: 280px;
+    max-width: 70vw;
+    padding: 9px 11px;
+    border-radius: 8px;
+    background: #0F172A;
+    border: 1px solid #334155;
+    color: #E2E8F0;
+    font-size: 12px;
+    font-weight: 400;
+    line-height: 1.45;
+    text-align: left;
+    white-space: normal;
+    box-shadow: 0 10px 25px rgba(0, 0, 0, 0.55);
+    opacity: 0;
+    pointer-events: none;
+    z-index: 9999;
+    transition: opacity 0.15s ease-in-out;
+  }
+  .info-i:hover::after {
+    opacity: 1;
+  }
+  .info-i-right::after {
+    left: auto;
+    right: 0;
+    transform: none;
+  }
+  .section-row {
+    display: flex;
+    align-items: center;
+    margin: 14px 0 4px 0;
+  }
+  .section-title-md {
+    font-size: 1.05rem;
+    font-weight: 650;
+    color: #F1F5F9;
+  }
   .exec-card {
     background: #111827;
     border: 1px solid #1F2937;
@@ -79,7 +148,7 @@ CUSTOM_CSS = """
     padding: 18px 22px;
     margin: 10px 0 18px 0;
   }
-  .exec-card h4 { margin: 0 0 8px 0; color: #F8FAFC; font-size: 1.08rem; }
+  .exec-card h4 { margin: 0 0 8px 0; color: #F8FAFC; font-size: 1.08rem; display: flex; align-items: center; flex-wrap: wrap; }
   .exec-card p { margin: 0 0 10px 0; color: #CBD5E1; line-height: 1.55; font-size: 0.96rem; }
   .exec-card ul { margin: 6px 0 6px 0; padding-left: 20px; color: #CBD5E1; line-height: 1.6; font-size: 0.93rem; }
   .exec-caveat { color: #94A3B8; font-size: 0.82rem; margin-top: 10px; border-top: 1px solid #1F2937; padding-top: 8px; }
@@ -105,6 +174,86 @@ CUSTOM_CSS = """
   }
 </style>
 """
+
+
+def info_icon_html(tip: str, align_right: bool = False) -> str:
+    safe_tip = html.escape(tip, quote=True)
+    cls = "info-i info-i-right" if align_right else "info-i"
+    return f'<span class="{cls}" data-tip="{safe_tip}">i</span>'
+
+
+def section_title(title: str, help_text: str) -> None:
+    st.markdown(
+        f'<div class="section-row"><span class="section-title-md">{html.escape(title)}</span>{info_icon_html(help_text)}</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def column_help_config(columns: list[str]) -> dict[str, st.column_config.Column]:
+    """Attach plain-English hover (i) explanations to every table column header."""
+    descriptions: dict[str, str] = {
+        "Ticker": "Market symbol used on exchanges (e.g., SPY = S&P 500 ETF, AAPL = Apple).",
+        "Name": "Full asset or fund name.",
+        "Category": "Asset class or market sector (broad index, tech, bonds, gold, crypto).",
+        "Latest Bar": "Timestamp of the most recent price bar returned by Yahoo Finance.",
+        "Current Price ($)": "Most recent closing/traded price in USD.",
+        "Last Move (%)": "Percentage price change during the latest completed bar.",
+        "Trend": "Overall direction comparing current price to its 50-day (medium-term) and 200-day (long-term) moving averages.",
+        "Risk Level": "Plain-English volatility tier: Low (<15%/yr), Moderate (15–28%/yr), or High (>28%/yr).",
+        "Annual Risk (%)": "Annualized 20-day volatility — roughly how wide the price swings over a typical year. Lower = calmer ride.",
+        "Daily Swing (%)": "Typical single-day percentage move (+/- 1 standard deviation).",
+        "Projected Move (%)": "TimesFM 2.5 middle (median) projected percentage change over your chosen timeframe.",
+        "80% Likely Range": "Price band from TimesFM's 10th to 90th percentile — historically captured ~80% of real outcomes.",
+        "Reward/Risk Ratio": "Upside (90th pct) divided by downside (10th pct). Above 1.0 means upside range exceeds downside range.",
+        "1M Return (%)": "Actual price return over the past ~1 month (21 trading days).",
+        "6M Return (%)": "Actual price return over the past ~6 months (126 trading days).",
+        "1Y Return (%)": "Actual price return over the past ~1 year (252 trading days).",
+        "Pullback (%)": "How far below its 1-year highest price the asset currently sits (0% = at peak).",
+        "From Peak": "Plain-English summary of whether the asset is near highs or in a pullback/dip.",
+        "Stance": "Combined summary of trend direction, volatility risk, and TimesFM projection (not financial advice).",
+        # Scenario & replay columns
+        "Historical Period": "Real historical market regime used to replay your exact portfolio allocation.",
+        "Starting ($)": "Initial dollar amount at the start of that historical period.",
+        "Ending ($)": "What your portfolio would have been worth at the end of that historical period.",
+        "Total Return (%)": "Total percentage gain or loss over that historical period.",
+        "Worst Temporary Drop (%)": "Deepest peak-to-trough percentage drop you would have experienced during that period.",
+        "Scenario": "Custom name you gave this saved scenario.",
+        "Allocation": "Normalized percentage weights across the assets in this scenario.",
+        "Horizon (d)": "Number of future trading days simulated (~20 days = 1 month, ~60 days = 3 months).",
+        "Contributed ($)": "Starting capital plus all scheduled monthly contributions added during the scenario.",
+        "Downside 10% ($)": "Pessimistic 1-in-10 ending value — 90% of simulated paths finished above this amount.",
+        "Median ($)": "Middle (50th percentile) ending portfolio value across 1,500 simulated paths.",
+        "Upside 90% ($)": "Optimistic 9-in-10 ending value — only 10% of simulated paths finished above this amount.",
+        "Prob. Profit (%)": "Percentage of the 1,500 simulated paths that ended higher than your total dollars contributed.",
+        "1-in-10 Worst Dip (%)": "Severe peak-to-trough drawdown seen in the worst 10% of simulated paths.",
+        # Track record / quant columns
+        "Direction Hit Rate": "Percentage of days the model correctly predicted whether the asset moved up or down.",
+        "80% Range Honesty": "Percentage of real outcomes that actually fell inside TimesFM's predicted 10%–90% range (target: 80%).",
+        "TimesFM Return": "Cumulative historical return following the simple TimesFM directional rule (net of fees).",
+        "TimesFM Worst Drop": "Deepest peak-to-trough drop experienced by the TimesFM signal strategy.",
+        "Buy & Hold Return": "Cumulative return from simply buying and holding the asset over the same 11-year window.",
+        "Buy & Hold Worst Drop": "Deepest peak-to-trough crash experienced by simply buying and holding.",
+        "ticker": "Asset symbol tested.",
+        "model": "Forecasting model compared (TimesFM 2.5 vs. Zero-Return vs. 20-Day Moving Average Drift).",
+        "mae": "Mean Absolute Error — average size of daily return forecast mistakes (lower is better).",
+        "rmse": "Root Mean Squared Error — penalizes large forecast misses more heavily (lower is better).",
+        "directional_accuracy": "Fraction of days where predicted up/down direction matched reality (0.50 = coin flip).",
+        "spearman_ic": "Information Coefficient (Spearman rank correlation) between predicted and actual returns (+1 = perfect, 0 = no rank edge).",
+        "mean_pinball_loss": "Probabilistic accuracy score across all 9 quantile levels (10%–90%). Lower = better calibrated uncertainty.",
+        "quantile_calibration_mae": "Average gap between predicted quantile probability and actual hit rate (0.00 = perfect honesty).",
+        "interval_80_coverage": "Actual share of real days landing inside the predicted 10%–90% interval (ideal = 0.80).",
+        "cum_return": "Total cumulative strategy return over the backtest period (e.g., 1.60 = +160%).",
+        "ann_sharpe": "Annualized Sharpe Ratio — return earned per unit of volatility risk (above 1.0 is strong).",
+        "max_drawdown": "Worst peak-to-trough percentage decline during the backtest (e.g., -0.25 = -25%).",
+        "bh_cum_return": "Buy & Hold cumulative return over the exact same period for comparison.",
+        "bh_ann_sharpe": "Buy & Hold annualized Sharpe ratio over the same period.",
+        "bh_max_drawdown": "Buy & Hold worst peak-to-trough crash over the same period.",
+    }
+    return {
+        col: st.column_config.Column(col, help=descriptions[col])
+        for col in columns
+        if col in descriptions
+    }
 
 
 @st.cache_resource(show_spinner="Loading Google TimesFM 2.5 onto GPU...")
@@ -139,7 +288,6 @@ def list_saved_runs() -> list[Path]:
 
 
 def us_market_status() -> tuple[str, str]:
-    """Check whether regular NYSE/NASDAQ trading hours are currently active."""
     now_ny = datetime.now(ZoneInfo("America/New_York"))
     is_weekday = now_ny.weekday() < 5
     minutes = now_ny.hour * 60 + now_ny.minute
@@ -155,9 +303,15 @@ def render_header() -> bool:
     gpu_text = f"GPU: {torch.cuda.get_device_name(0)}" if torch.cuda.is_available() else "CPU Mode"
     mkt_text, mkt_cls = us_market_status()
 
-    c1, c2 = st.columns([2.6, 2.0])
+    gpu_tip = "TimesFM 2.5 runs locally inside Docker on your NVIDIA GPU with zero cloud API fees and full privacy."
+    mkt_tip = "Regular US stock trading is 9:30 AM – 4:00 PM New York time (Mon–Fri). Crypto like BTC-USD updates 24/7."
+
+    c1, c2 = st.columns([2.5, 2.1])
     with c1:
-        st.markdown("## TimesFM Market Intelligence")
+        st.markdown(
+            f"## TimesFM Market Intelligence {info_icon_html('Hover over any (i) icon across this dashboard for a plain-English explanation of what each metric, chart, or control does.')}",
+            unsafe_allow_html=True,
+        )
         st.caption(
             "Live probabilistic market analysis, plain-English Q&A, and custom portfolio scenario modeling powered by Google TimesFM 2.5."
         )
@@ -165,8 +319,8 @@ def render_header() -> bool:
         st.markdown(
             f"""
             <div style="text-align:right; padding-top:14px;">
-              <span class="pill pill-green">● {gpu_text}</span>
-              <span class="pill {mkt_cls}">● {mkt_text}</span>
+              <span class="pill pill-green">● {gpu_text}{info_icon_html(gpu_tip, align_right=True)}</span>
+              <span class="pill {mkt_cls}">● {mkt_text}{info_icon_html(mkt_tip, align_right=True)}</span>
             </div>
             """,
             unsafe_allow_html=True,
@@ -175,15 +329,15 @@ def render_header() -> bool:
     bar1, bar2 = st.columns([3.8, 1.2])
     with bar1:
         st.markdown(
-            '<div class="guide-box"><b>Research Notice:</b> Forecasts are probabilistic price ranges generated by '
-            '<code>google/timesfm-2.5-200m-pytorch</code> strictly from historical market behavior — educational research only, not financial advice.</div>',
+            f'<div class="guide-box"><b>Research Notice</b>{info_icon_html("TimesFM only sees historical price sequences; it cannot know breaking news, earnings surprises, or macro policy changes ahead of time.")}: '
+            'Forecasts are probabilistic price ranges generated by <code>google/timesfm-2.5-200m-pytorch</code> strictly from historical market behavior — educational research only, not financial advice.</div>',
             unsafe_allow_html=True,
         )
     with bar2:
         prepost = st.toggle(
             "Include Pre/Post-Market",
             value=False,
-            help="Include extended-hours US quotes when fetching intraday bars from Yahoo Finance.",
+            help="When enabled, intraday charts include pre-market (4:00–9:30 AM ET) and after-hours (4:00–8:00 PM ET) US quotes from Yahoo Finance.",
         )
     return prepost
 
@@ -192,38 +346,48 @@ def render_header() -> bool:
 # TAB 1: ASK & QUERY (DIRECT ANSWERS + UNIVERSAL SCREENER)
 # =============================================================================
 def render_ask_and_query_tab(prepost: bool) -> None:
-    st.subheader("Ask a Direct Market Question")
+    st.subheader(
+        "Ask a Direct Market Question",
+        help="Type any plain-English question about stocks, ETFs, crypto, comparisons, risk, dollar projections, or TimesFM's accuracy. The engine fetches live Yahoo Finance data and runs GPU forecasts to answer directly.",
+    )
     st.caption(
-        "Ask about any stock, ETF, crypto, comparison, risk level, dollar investment, or model track record — answered directly with live data and GPU forecasts."
+        "Click any starter question or write your own — include ticker names (e.g. Apple, NVDA, SPY, Gold, Bitcoin), timeframes (1 week, 3 months), or dollar amounts ($10,000)."
     )
 
     starter_questions = [
-        "Compare SPY vs QQQ vs AAPL for 3 months",
-        "What is the safest option right now?",
-        "Should I look at NVDA short-term or long-term?",
-        "What happens if I invest $10,000 in SPY for 3 months?",
-        "Which assets are in a dip right now?",
-        "How accurate is TimesFM on past data?",
+        ("Compare SPY vs QQQ vs AAPL for 3 months", "Side-by-side live comparison of trend, volatility, and 3-month TimesFM projections."),
+        ("What is the safest option right now?", "Ranks all tracked markets from calmest (lowest volatility) to bumpiest."),
+        ("Should I look at NVDA short-term or long-term?", "Compares 1-week short-term vs. 3-month long-term outlook, trend alignment, and risk for NVDA."),
+        ("What happens if I invest $10,000 in SPY for 3 months?", "Translates TimesFM's probabilistic forecast into expected, downside, and upside dollar values."),
+        ("Which assets are in a dip right now?", "Finds assets trading furthest below their 1-year peak along with trend and rebound ranges."),
+        ("How accurate is TimesFM on past data?", "Pulls real 11-year zero-lookahead validation results from your local walk-forward backtest."),
     ]
 
     if "active_question" not in st.session_state:
-        st.session_state["active_question"] = starter_questions[0]
+        st.session_state["active_question"] = starter_questions[0][0]
 
     chip_cols = st.columns(3)
-    for i, q_text in enumerate(starter_questions):
-        if chip_cols[i % 3].button(q_text, use_container_width=True, key=f"chip_{i}"):
+    for i, (q_text, q_help) in enumerate(starter_questions):
+        if chip_cols[i % 3].button(q_text, use_container_width=True, help=q_help, key=f"chip_{i}"):
             st.session_state["active_question"] = q_text
 
     q_col, btn_col = st.columns([4.5, 1.0])
     with q_col:
         user_q = st.text_input(
-            "Your question",
+            "Ask a question about any market, stock, comparison, or dollar amount",
             value=st.session_state["active_question"],
-            label_visibility="collapsed",
             placeholder="e.g. Compare MSFT vs GOOGL for 1 month, or What if I invest $25,000 in QQQ?",
+            help="Supports company names (Apple, Nvidia, Gold, Bonds, Bitcoin) or any Yahoo Finance ticker (AMD, JPM, VOO, SAP.DE), horizons (today, 1 week, 1 month, 3 months, 6 months), and dollar amounts ($5k, $10,000).",
         )
     with btn_col:
-        ask_clicked = st.button("Get Direct Answer", type="primary", use_container_width=True)
+        st.write("")
+        st.write("")
+        ask_clicked = st.button(
+            "Get Direct Answer",
+            type="primary",
+            use_container_width=True,
+            help="Fetch fresh live market bars and run TimesFM 2.5 on your GPU to answer this question.",
+        )
 
     if ask_clicked:
         st.session_state["active_question"] = user_q
@@ -234,25 +398,29 @@ def render_ask_and_query_tab(prepost: bool) -> None:
             forecaster = get_cached_timesfm(max_context=512, max_horizon=128, infer_is_positive=False)
             ans = answer_market_question(query_to_run, forecaster, prepost=prepost)
 
-        bullets_html = "".join(f"<li>{b}</li>" for b in ans.bullet_points)
-        # Convert simple **bold** markdown inside card to HTML <b>
         def _md_bold(s: str) -> str:
             parts = s.split("**")
             return "".join(f"<b>{p}</b>" if idx % 2 == 1 else p for idx, p in enumerate(parts))
 
+        bullets_html = "".join(f"<li>{_md_bold(b)}</li>" for b in ans.bullet_points)
+        answer_tip = "This direct answer is computed live from real Yahoo Finance prices and Google TimesFM 2.5 probabilistic forecasts — no hardcoded or simulated numbers."
         st.markdown(
             f"""
             <div class="exec-card">
-              <h4>{ans.headline}</h4>
+              <h4>{html.escape(ans.headline)}{info_icon_html(answer_tip)}</h4>
               <p>{_md_bold(ans.direct_answer)}</p>
-              <ul>{_md_bold(bullets_html)}</ul>
-              <div class="exec-caveat">Note: {ans.caveat}</div>
+              <ul>{bullets_html}</ul>
+              <div class="exec-caveat">Note: {html.escape(ans.caveat)}</div>
             </div>
             """,
             unsafe_allow_html=True,
         )
 
         if ans.focus_ohlcv is not None and ans.focus_point is not None and ans.focus_quantiles is not None and ans.focus_ticker:
+            section_title(
+                f"{ans.focus_ticker} Forecast Chart",
+                "White line = real price history. Blue/amber dotted lines = 50-day & 200-day trend averages. Green dashed line = TimesFM middle projection; shaded bands = 60% and 80% expected price ranges.",
+            )
             st.plotly_chart(
                 plain_price_trend_forecast_chart(
                     ohlcv=ans.focus_ohlcv,
@@ -267,31 +435,65 @@ def render_ask_and_query_tab(prepost: bool) -> None:
             )
 
         if ans.scatter_df is not None and not ans.scatter_df.empty:
+            section_title(
+                "Risk vs. Projected Return Map",
+                "Assets further LEFT are calmer and steadier; assets further RIGHT swing more sharply. Assets higher UP have a higher TimesFM projected move over this timeframe.",
+            )
             st.plotly_chart(
                 risk_reward_scatter_chart(ans.scatter_df, ans.horizon_label),
                 use_container_width=True,
             )
 
         if ans.table is not None and not ans.table.empty:
-            st.dataframe(ans.table, use_container_width=True, hide_index=True)
+            section_title(
+                "Supporting Data Table",
+                "Hover over any column header's (i) icon to see what that metric means. Click any column header to sort.",
+            )
+            st.dataframe(
+                ans.table,
+                use_container_width=True,
+                hide_index=True,
+                column_config=column_help_config(list(ans.table.columns)),
+            )
 
     # --- Universal Screener ("Query Everything") ---
     st.divider()
-    st.subheader("Universal Market Screener (Query & Filter Everything)")
-    st.caption("Filter across indexes, stocks, sectors, gold, bonds, crypto, or any custom tickers by trend, risk level, and projected move.")
+    st.subheader(
+        "Universal Market Screener (Query & Filter Everything)",
+        help="Scan multiple market categories plus any custom tickers in one GPU batch, then filter by trend direction, volatility risk, minimum projected move, or pullbacks.",
+    )
 
     all_categories = sorted({v["category"] for v in ASSET_DIRECTORY.values()})
     f1, f2, f3, f4 = st.columns([1.6, 1.5, 1.3, 1.3])
     with f1:
-        sel_cats = st.multiselect("Asset Categories", all_categories, default=all_categories[:4], key="scr_cats")
-        extra_syms = st.text_input("Add Custom Tickers (comma-separated)", value="", placeholder="e.g. AMD, JPM, VOO, SAP.DE", key="scr_extra")
+        sel_cats = st.multiselect(
+            "Asset Categories",
+            all_categories,
+            default=all_categories[:4],
+            key="scr_cats",
+            help="Choose which market groups (broad US indexes, mega-cap tech, bonds, gold, sectors, crypto) to include in your query.",
+        )
+        extra_syms = st.text_input(
+            "Add Custom Tickers (comma-separated)",
+            value="",
+            placeholder="e.g. AMD, JPM, VOO, SAP.DE",
+            key="scr_extra",
+            help="Add any valid Yahoo Finance ticker symbol (US stocks, ETFs, international stocks like ASML.AS, or crypto like ETH-USD).",
+        )
     with f2:
-        scr_horizon_name = st.selectbox("Forecast Horizon", list(HORIZON_PRESETS.keys()), index=2, key="scr_horizon")
+        scr_horizon_name = st.selectbox(
+            "Forecast Horizon",
+            list(HORIZON_PRESETS.keys()),
+            index=2,
+            key="scr_horizon",
+            help="How far ahead TimesFM should project: intraday (~3 hrs), short-term (1 week), medium-term (1 month), or long-term (3–6 months).",
+        )
         trend_filter = st.multiselect(
             "Filter by Trend",
             ["Strong Uptrend", "Mild Uptrend", "Sideways / Choppy", "Downtrend"],
             default=["Strong Uptrend", "Mild Uptrend", "Sideways / Choppy", "Downtrend"],
             key="scr_trend",
+            help="Keep only assets matching these trend directions (based on 50-day and 200-day moving averages).",
         )
     with f3:
         risk_filter = st.multiselect(
@@ -299,13 +501,38 @@ def render_ask_and_query_tab(prepost: bool) -> None:
             ["Low Volatility", "Moderate Volatility", "High Volatility"],
             default=["Low Volatility", "Moderate Volatility", "High Volatility"],
             key="scr_risk",
+            help="Filter by how bumpy the ride is: Low (<15%/yr vol), Moderate (15–28%/yr), High (>28%/yr).",
         )
-        min_proj = st.slider("Min Projected Move (%)", -10.0, 10.0, -10.0, step=0.5, key="scr_min_proj")
+        min_proj = st.slider(
+            "Min Projected Move (%)",
+            -10.0,
+            10.0,
+            -10.0,
+            step=0.5,
+            key="scr_min_proj",
+            help="Hide assets whose TimesFM middle projected move is below this percentage.",
+        )
     with f4:
-        max_pullback_only = st.checkbox("Only Show Pullbacks (>3% off high)", value=False, key="scr_dip_only")
-        sort_by = st.selectbox("Sort Results By", ["Projected Move (%)", "Annual Risk (%)", "6M Return (%)", "Reward/Risk Ratio", "Pullback (%)"], index=0, key="scr_sort")
+        max_pullback_only = st.checkbox(
+            "Only Show Pullbacks (>3% off high)",
+            value=False,
+            key="scr_dip_only",
+            help="Useful for 'buy the dip' research: only display assets currently trading at least 3% below their 1-year peak.",
+        )
+        sort_by = st.selectbox(
+            "Sort Results By",
+            ["Projected Move (%)", "Annual Risk (%)", "6M Return (%)", "Reward/Risk Ratio", "Pullback (%)"],
+            index=0,
+            key="scr_sort",
+            help="Choose how to rank the filtered table (e.g., highest projected return, calmest risk, or deepest pullback).",
+        )
 
-    if st.button("Run Screener Query on GPU", type="primary", key="run_screener_btn"):
+    if st.button(
+        "Run Screener Query on GPU",
+        type="primary",
+        key="run_screener_btn",
+        help="Fetch live market data for all selected categories + custom tickers and forecast them together in a single GPU batch.",
+    ):
         chosen = [sym for sym, info in ASSET_DIRECTORY.items() if info["category"] in sel_cats]
         for extra in extra_syms.split(","):
             s = extra.strip().upper()
@@ -347,12 +574,18 @@ def render_ask_and_query_tab(prepost: bool) -> None:
                 "Trend", "Risk Level", "Annual Risk (%)", "Projected Move (%)",
                 "80% Likely Range", "Reward/Risk Ratio", "6M Return (%)", "From Peak", "Stance",
             ]
-            st.dataframe(filtered[cols], use_container_width=True, hide_index=True)
+            st.dataframe(
+                filtered[cols],
+                use_container_width=True,
+                hide_index=True,
+                column_config=column_help_config(cols),
+            )
             st.download_button(
                 "Download Screener Results (CSV)",
                 data=filtered[cols].to_csv(index=False).encode("utf-8"),
                 file_name="timesfm_screener_results.csv",
                 mime="text/csv",
+                help="Save this filtered table as a spreadsheet-ready CSV file.",
             )
         if errs:
             st.warning("Skipped: " + "; ".join(errs))
@@ -362,19 +595,35 @@ def render_ask_and_query_tab(prepost: bool) -> None:
 # TAB 2: MARKET OVERVIEW
 # =============================================================================
 def render_market_overview_tab(prepost: bool) -> None:
-    st.subheader("Live Market Pulse & Opportunity Map")
+    st.subheader(
+        "Live Market Pulse & Opportunity Map",
+        help="A live bird's-eye view of major indexes, tech leaders, gold, bonds, and crypto so you can compare trend direction, risk, and TimesFM's expected ranges at a glance.",
+    )
 
     c1, c2, c3 = st.columns([2.0, 2.5, 1.0])
     with c1:
-        preset_name = st.selectbox("Investment Timeframe", list(HORIZON_PRESETS.keys()), index=1, key="ov_horizon")
+        preset_name = st.selectbox(
+            "Investment Timeframe",
+            list(HORIZON_PRESETS.keys()),
+            index=1,
+            key="ov_horizon",
+            help="Switch between intraday (~3 hours), short-term (1 week), medium-term (1 month), or long-term (3–6 months).",
+        )
     with c2:
         watchlist_str = st.text_input(
             "Tracked Market Basket (edit or add any symbol)",
             value=", ".join(DEFAULT_UNIVERSE),
             key="ov_watchlist",
+            help="Comma-separated list of Yahoo Finance tickers to scan together on your GPU.",
         )
     with c3:
-        refresh_opt = st.selectbox("Auto-Refresh", ["Off", "30s", "60s", "300s"], index=0, key="ov_refresh")
+        refresh_opt = st.selectbox(
+            "Auto-Refresh",
+            ["Off", "30s", "60s", "300s"],
+            index=0,
+            key="ov_refresh",
+            help="Automatically re-fetch live market bars and re-run TimesFM at this interval without reloading the whole page.",
+        )
 
     preset = HORIZON_PRESETS[preset_name]
     refresh_secs = None if refresh_opt == "Off" else int(refresh_opt.rstrip("s"))
@@ -387,7 +636,7 @@ def render_market_overview_tab(prepost: bool) -> None:
         with t1:
             st.caption(f"Fetched: **{now_utc}** · Horizon: **{preset['short_label']}** · Auto-refresh: **{refresh_opt}**")
         with t2:
-            if st.button("Refresh Now", use_container_width=True, key="ov_refresh_btn"):
+            if st.button("Refresh Now", use_container_width=True, key="ov_refresh_btn", help="Pull fresh live market bars from Yahoo Finance immediately."):
                 st.rerun(scope="fragment")
 
         forecaster = get_cached_timesfm(max_context=512, max_horizon=128, infer_is_positive=False)
@@ -414,29 +663,52 @@ def render_market_overview_tab(prepost: bool) -> None:
         n_up = int(scan_df["Trend"].str.contains("Uptrend").sum())
 
         k1, k2, k3, k4 = st.columns(4)
-        k1.metric("Market Breadth", f"{n_up} / {len(scan_df)} Uptrends", f"Avg Risk: {scan_df['Annual Risk (%)'].mean():.1f}%/yr")
-        k2.metric(f"Top Projection ({preset['short_label']})", f"{best_proj['Ticker']} ({best_proj['Projected Move (%)']:+.2f}%)", str(best_proj["80% Likely Range"]))
-        k3.metric("Strongest 6M Trend", f"{strongest_6m['Ticker']} ({strongest_6m['6M Return (%)']:+.1f}%)", str(strongest_6m["Trend"]))
-        k4.metric("Calmest Ride", f"{calmest['Ticker']} ({calmest['Annual Risk (%)']:.1f}%/yr)", f"Live scan {elapsed_ms:.0f} ms")
+        k1.metric(
+            "Market Breadth",
+            f"{n_up} / {len(scan_df)} Uptrends",
+            f"Avg Risk: {scan_df['Annual Risk (%)'].mean():.1f}%/yr",
+            help="How many assets in your basket are currently in an uptrend (price above its 200-day average). Higher breadth signals healthier overall market momentum.",
+        )
+        k2.metric(
+            f"Top Projection ({preset['short_label']})",
+            f"{best_proj['Ticker']} ({best_proj['Projected Move (%)']:+.2f}%)",
+            str(best_proj["80% Likely Range"]),
+            help="The asset with the highest TimesFM median projected percentage move over your chosen horizon, along with its 80% likely price range.",
+        )
+        k3.metric(
+            "Strongest 6M Trend",
+            f"{strongest_6m['Ticker']} ({strongest_6m['6M Return (%)']:+.1f}%)",
+            str(strongest_6m["Trend"]),
+            help="The asset with the strongest actual price gain over the past 6 months.",
+        )
+        k4.metric(
+            "Calmest Ride",
+            f"{calmest['Ticker']} ({calmest['Annual Risk (%)']:.1f}%/yr)",
+            f"Live scan {elapsed_ms:.0f} ms",
+            help="The asset with the lowest recent annualized volatility — smoothest day-to-day price behavior.",
+        )
 
+        section_title(
+            "Risk vs. Projected Return Map",
+            "Compare every asset visually: LEFT = calmer/steadier, RIGHT = more volatile/bumpy; UP = stronger TimesFM projected return, DOWN = weaker projection. Hover over any dot for full details.",
+        )
         st.plotly_chart(risk_reward_scatter_chart(scan_df, str(preset["short_label"])), use_container_width=True)
 
-        with st.expander("How to read the Risk vs. Return Map and Table"):
-            st.markdown(
-                """
-                - **Horizontal Axis (Risk / Volatility):** Assets further **left** have smoother, steadier day-to-day moves; assets further **right** experience larger swings.
-                - **Vertical Axis (Projected Move):** TimesFM's middle projection over your selected horizon.
-                - **80% Likely Range:** Historically, TimesFM's 10th–90th percentile band has captured **~79–80% of real outcomes** — use this to check whether the potential downside fits your comfort level.
-                - **Latest Bar:** Shows the exact market timestamp returned by Yahoo Finance (US stocks pause overnight/weekends while `BTC-USD` updates 24/7).
-                """
-            )
-
+        section_title(
+            "Side-by-Side Market Comparison Table",
+            "Hover over any column header's (i) icon to see its definition, or click a column header to sort.",
+        )
         cols = [
             "Ticker", "Name", "Latest Bar", "Current Price ($)", "Last Move (%)",
             "Trend", "Risk Level", "Projected Move (%)", "80% Likely Range",
             "1M Return (%)", "6M Return (%)", "From Peak", "Stance",
         ]
-        st.dataframe(scan_df[cols].sort_values("Projected Move (%)", ascending=False), use_container_width=True, hide_index=True)
+        st.dataframe(
+            scan_df[cols].sort_values("Projected Move (%)", ascending=False),
+            use_container_width=True,
+            hide_index=True,
+            column_config=column_help_config(cols),
+        )
 
         if skipped:
             st.warning("Skipped: " + "; ".join(skipped))
@@ -448,17 +720,44 @@ def render_market_overview_tab(prepost: bool) -> None:
 # TAB 3: STOCK / ETF DEEP DIVE
 # =============================================================================
 def render_deep_dive_tab(prepost: bool) -> None:
-    st.subheader("Single-Asset Deep Dive & Behavior Analysis")
+    st.subheader(
+        "Single-Asset Deep Dive & Behavior Analysis",
+        help="Inspect any individual stock, ETF, or cryptocurrency in full detail: trend structure, TimesFM future price cone, volatility/dip history, and a historical dollar investment check.",
+    )
 
     c1, c2, c3, c4 = st.columns([1.2, 2.2, 1.1, 1.0])
     with c1:
-        ticker = st.text_input("Ticker Symbol", value="SPY", key="dd_ticker").strip().upper() or "SPY"
+        ticker = st.text_input(
+            "Ticker Symbol",
+            value="SPY",
+            key="dd_ticker",
+            help="Enter any Yahoo Finance symbol — e.g., SPY, QQQ, AAPL, NVDA, MSFT, GLD, TLT, BTC-USD, or SAP.DE.",
+        ).strip().upper() or "SPY"
     with c2:
-        preset_name = st.selectbox("Forecast Horizon", list(HORIZON_PRESETS.keys()), index=2, key="dd_horizon")
+        preset_name = st.selectbox(
+            "Forecast Horizon",
+            list(HORIZON_PRESETS.keys()),
+            index=2,
+            key="dd_horizon",
+            help="Choose how far into the future TimesFM should project prices and uncertainty bands.",
+        )
     with c3:
-        show_trends = st.checkbox("Show 50d & 200d Averages", value=True, key="dd_trends")
+        st.write("")
+        st.write("")
+        show_trends = st.checkbox(
+            "Show 50d & 200d Averages",
+            value=True,
+            key="dd_trends",
+            help="Overlays the 50-day (medium-term) and 200-day (long-term) moving average lines. Price above both typically indicates a healthy uptrend.",
+        )
     with c4:
-        refresh_opt = st.selectbox("Auto-Refresh", ["Off", "30s", "60s", "300s"], index=0, key="dd_refresh")
+        refresh_opt = st.selectbox(
+            "Auto-Refresh",
+            ["Off", "30s", "60s", "300s"],
+            index=0,
+            key="dd_refresh",
+            help="Automatically refresh live quotes and re-forecast on your GPU at this interval.",
+        )
 
     preset = HORIZON_PRESETS[preset_name]
     refresh_secs = None if refresh_opt == "Off" else int(refresh_opt.rstrip("s"))
@@ -500,10 +799,12 @@ def render_deep_dive_tab(prepost: bool) -> None:
             stance = plain_stance(str(beh["trend"]), str(beh["risk_label"]), proj_pct)
             latest_bar = pd.Timestamp(beh["last_ts"]).strftime("%Y-%m-%d %H:%M") if preset["interval"] != "1d" else pd.Timestamp(beh["last_ts"]).strftime("%Y-%m-%d")
 
+            brief_tip = "Plain-English synthesis combining moving-average trend structure, 20-day realized volatility, distance from 1-year highs, and TimesFM 2.5's probabilistic forecast."
             st.markdown(
                 f"""
                 <div class="exec-card" style="border-left-color:{beh['risk_color']};">
-                  <h4>{asset_name(ticker)} ({ticker}) · {stance} <span style="color:#94A3B8; font-weight:400; font-size:0.85rem;">(Latest bar: {latest_bar} · GPU {gpu_ms:.0f} ms)</span></h4>
+                  <h4>{html.escape(asset_name(ticker))} ({html.escape(ticker)}) · {html.escape(stance)}{info_icon_html(brief_tip)}
+                      <span style="color:#94A3B8; font-weight:400; font-size:0.85rem; margin-left:8px;">(Latest bar: {latest_bar} · GPU {gpu_ms:.0f} ms)</span></h4>
                   <ul>
                     <li><b>Trend Structure:</b> <b>{beh['trend']}</b> — {beh['trend_detail']}
                         (1M: <b>{beh['ret_1m']:+.1f}%</b> · 6M: <b>{beh['ret_6m']:+.1f}%</b> · 1Y: <b>{beh['ret_1y']:+.1f}%</b>).</li>
@@ -518,11 +819,35 @@ def render_deep_dive_tab(prepost: bool) -> None:
             )
 
             m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Current Price", f"${last_p:,.2f}", f"{beh['last_bar_pct']:+.2f}% latest bar")
-            m2.metric(f"Projected ({preset['short_label']})", f"${end_mid:,.2f}", f"{proj_pct:+.2f}%")
-            m3.metric("80% Expected Range", f"${end_lo:,.2f} – ${end_hi:,.2f}", f"{lo_pct:+.1f}% to {hi_pct:+.1f}%")
-            m4.metric("Volatility Profile", str(beh["risk_label"]), f"±{beh['daily_swing_pct']:.2f}% / day")
+            m1.metric(
+                "Current Price",
+                f"${last_p:,.2f}",
+                f"{beh['last_bar_pct']:+.2f}% latest bar",
+                help="Latest price fetched from Yahoo Finance and percentage change over the most recent bar.",
+            )
+            m2.metric(
+                f"Projected ({preset['short_label']})",
+                f"${end_mid:,.2f}",
+                f"{proj_pct:+.2f}%",
+                help="TimesFM 2.5's middle (median) projected price at the end of your selected timeframe.",
+            )
+            m3.metric(
+                "80% Expected Range",
+                f"${end_lo:,.2f} – ${end_hi:,.2f}",
+                f"{lo_pct:+.1f}% to {hi_pct:+.1f}%",
+                help="10th-to-90th percentile price envelope. On 11 years of past data, ~80% of actual outcomes landed inside this range.",
+            )
+            m4.metric(
+                "Volatility Profile",
+                str(beh["risk_label"]),
+                f"±{beh['daily_swing_pct']:.2f}% / day",
+                help="Measures how bumpy daily price swings have been over the last 20 trading days.",
+            )
 
+            section_title(
+                "Price Trend & TimesFM Future Cone",
+                "Zoom or drag on the chart to inspect any period. The shaded green cone shows where TimesFM expects the price to travel — inner band = 60% likely range, outer band = 80% likely range.",
+            )
             st.plotly_chart(
                 plain_price_trend_forecast_chart(
                     ohlcv=df,
@@ -537,14 +862,36 @@ def render_deep_dive_tab(prepost: bool) -> None:
             )
 
             daily_df = df if preset["interval"] == "1d" else fetch_live_ohlcv(ticker, interval="1d", period="5y", auto_adjust=True)
+            section_title(
+                "Market Behavior Diagnostics (Volatility & Pullbacks)",
+                "Left chart shows whether swings are currently calm or stormy compared to history. Right chart shows how deeply this asset has dipped below its highs and how fast it typically recovers.",
+            )
             st.plotly_chart(behavior_volatility_and_dip_chart(daily_df, ticker), use_container_width=True)
 
-            st.markdown("#### Historical Dollar Reality Check")
+            section_title(
+                "Historical Dollar Reality Check",
+                "See what a real dollar investment in this asset would have grown to over the last 1, 3, or 5 years — and the worst temporary dollar loss you would have had to endure.",
+            )
             w1, w2 = st.columns([1.2, 1.2])
             with w1:
-                invest_amt = st.number_input("Starting Amount ($)", 500, 1_000_000, 10_000, step=1_000, key="dd_invest")
+                invest_amt = st.number_input(
+                    "Starting Amount ($)",
+                    500,
+                    1_000_000,
+                    10_000,
+                    step=1_000,
+                    key="dd_invest",
+                    help="Hypothetical dollar amount invested at the start of the selected lookback period.",
+                )
             with w2:
-                years_back = st.radio("Lookback Period", [1, 3, 5], index=2, horizontal=True, key="dd_years")
+                years_back = st.radio(
+                    "Lookback Period (Years)",
+                    [1, 3, 5],
+                    index=2,
+                    horizontal=True,
+                    key="dd_years",
+                    help="How many years ago the hypothetical investment was made.",
+                )
 
             cutoff = daily_df.index[-1] - pd.Timedelta(days=int(years_back * 365.25))
             hist_sub = daily_df[daily_df.index >= cutoff]
@@ -558,9 +905,24 @@ def render_deep_dive_tab(prepost: bool) -> None:
                 worst_dip_dollars = float((val_series - peak_val).min())
 
                 p1, p2, p3 = st.columns(3)
-                p1.metric(f"Value After {years_back}Y", f"${final_val:,.0f}", f"{profit:+,.0f} ({(profit/invest_amt)*100:+.1f}%)")
-                p2.metric("Worst Temporary Drop (%)", f"{worst_dip_pct:.1f}%", "Peak-to-trough drawdown")
-                p3.metric("Worst Temporary Drop ($)", f"-${abs(worst_dip_dollars):,.0f}", "Max unrealized dip")
+                p1.metric(
+                    f"Value After {years_back}Y",
+                    f"${final_val:,.0f}",
+                    f"{profit:+,.0f} ({(profit/invest_amt)*100:+.1f}%)",
+                    help="Ending portfolio value today assuming buy-and-hold with dividends/splits adjusted.",
+                )
+                p2.metric(
+                    "Worst Temporary Drop (%)",
+                    f"{worst_dip_pct:.1f}%",
+                    "Peak-to-trough drawdown",
+                    help="Largest percentage drop from any previous peak during this lookback window.",
+                )
+                p3.metric(
+                    "Worst Temporary Drop ($)",
+                    f"-${abs(worst_dip_dollars):,.0f}",
+                    "Max unrealized dip",
+                    help="Largest dollar drop from peak value you would have experienced on paper before recovery.",
+                )
                 st.plotly_chart(dollar_growth_chart(daily_df, ticker, float(invest_amt), years=int(years_back)), use_container_width=True)
         except Exception as exc:
             st.error(f"Could not analyze {ticker}: {exc}")
@@ -572,9 +934,9 @@ def render_deep_dive_tab(prepost: bool) -> None:
 # TAB 4: SCENARIO STUDIO (CREATE, STRESS-TEST & COMPARE SCENARIOS)
 # =============================================================================
 def render_scenario_studio_tab() -> None:
-    st.subheader("Portfolio & Market Scenario Studio")
-    st.caption(
-        "Design custom short-term or long-term portfolios, apply stress shocks or tailwinds, simulate 1,500 correlated TimesFM-calibrated paths, and compare multiple scenarios side by side."
+    st.subheader(
+        "Portfolio & Market Scenario Studio",
+        help="Build custom multi-asset portfolios, apply bull/bear/crash stress assumptions, simulate 1,500 correlated TimesFM-calibrated future paths, and save multiple scenarios to compare side by side.",
     )
 
     if "saved_scenarios" not in st.session_state:
@@ -584,53 +946,68 @@ def render_scenario_studio_tab() -> None:
     if "sc_stress_params" not in st.session_state:
         st.session_state["sc_stress_params"] = {"drift": 0.0, "vol": 1.0, "shock": 0.0, "name": "Base Case (TimesFM)"}
 
-    # Quick Portfolio Templates + Stress Presets
-    st.markdown("**1. Quick Templates (Optional)**")
+    section_title(
+        "1. Quick Portfolio & Market Stress Templates",
+        "Click any portfolio template to pre-fill asset weights, and click any market stress preset to test calm bull markets, corrections, or sudden crashes.",
+    )
     p_cols = st.columns(4)
-    if p_cols[0].button("Balanced 60/40 (SPY · TLT)", use_container_width=True):
+    if p_cols[0].button("Balanced 60/40 (SPY · TLT)", use_container_width=True, help="Classic balanced allocation: 60% S&P 500 stocks, 40% long-term US Treasury bonds."):
         st.session_state["sc_portfolio_preset"] = {"SPY": 60, "TLT": 40}
         st.rerun()
-    if p_cols[1].button("All-Weather (SPY · TLT · GLD)", use_container_width=True):
+    if p_cols[1].button("All-Weather (SPY · TLT · GLD)", use_container_width=True, help="Diversified defensive mix: 50% stocks, 30% bonds, 20% gold hedge."):
         st.session_state["sc_portfolio_preset"] = {"SPY": 50, "TLT": 30, "GLD": 20}
         st.rerun()
-    if p_cols[2].button("Growth Tech (QQQ · MSFT · NVDA)", use_container_width=True):
+    if p_cols[2].button("Growth Tech (QQQ · MSFT · NVDA)", use_container_width=True, help="Higher-return, higher-volatility tech focus: 50% Nasdaq 100, 25% Microsoft, 25% Nvidia."):
         st.session_state["sc_portfolio_preset"] = {"QQQ": 50, "MSFT": 25, "NVDA": 25}
         st.rerun()
-    if p_cols[3].button("Core Index (100% SPY)", use_container_width=True):
+    if p_cols[3].button("Core Index (100% SPY)", use_container_width=True, help="Pure US broad market benchmark: 100% S&P 500 ETF."):
         st.session_state["sc_portfolio_preset"] = {"SPY": 100}
         st.rerun()
 
     s_cols = st.columns(5)
-    if s_cols[0].button("Base Case (Pure TimesFM)", use_container_width=True):
+    if s_cols[0].button("Base Case (Pure TimesFM)", use_container_width=True, help="No artificial shocks — uses TimesFM 2.5's raw forecast drift and calibrated volatility."):
         st.session_state["sc_stress_params"] = {"drift": 0.0, "vol": 1.0, "shock": 0.0, "name": "Base Case (TimesFM)"}
         st.rerun()
-    if s_cols[1].button("Bull Tailwind (+10% / Calm)", use_container_width=True):
+    if s_cols[1].button("Bull Tailwind (+10% / Calm)", use_container_width=True, help="Simulates a supportive market environment: +10% annualized drift boost and slightly calmer swings (0.85x vol)."):
         st.session_state["sc_stress_params"] = {"drift": 10.0, "vol": 0.85, "shock": 0.0, "name": "Bull Market Tailwind"}
         st.rerun()
-    if s_cols[2].button("Correction (-10% / 1.5x Vol)", use_container_width=True):
+    if s_cols[2].button("Correction (-10% / 1.5x Vol)", use_container_width=True, help="Simulates a standard 10% market pullback on day 1 with elevated volatility (1.5x) and -5% drift headwind."):
         st.session_state["sc_stress_params"] = {"drift": -5.0, "vol": 1.5, "shock": -10.0, "name": "10% Market Correction"}
         st.rerun()
-    if s_cols[3].button("Crash Shock (-25% / 2.5x Vol)", use_container_width=True):
+    if s_cols[3].button("Crash Shock (-25% / 2.5x Vol)", use_container_width=True, help="Severe crisis stress test (like March 2020): immediate -25% shock with 2.5x turbulence."):
         st.session_state["sc_stress_params"] = {"drift": -10.0, "vol": 2.5, "shock": -25.0, "name": "Severe Crash Stress Test"}
         st.rerun()
-    if s_cols[4].button("High-Vol Chop (0% / 1.8x Vol)", use_container_width=True):
+    if s_cols[4].button("High-Vol Chop (0% / 1.8x Vol)", use_container_width=True, help="Sideways whipsaw market: zero extra drift but 1.8x larger daily swings."):
         st.session_state["sc_stress_params"] = {"drift": 0.0, "vol": 1.8, "shock": 0.0, "name": "High-Volatility Chop"}
         st.rerun()
 
-    st.markdown("**2. Configure Your Portfolio & Market Assumptions**")
+    section_title(
+        "2. Configure Portfolio Allocation & Stress Parameters",
+        "Customize which assets you hold, how much money you invest (including optional monthly additions), and any custom market shock or stop-loss rule.",
+    )
     left, right = st.columns([1.15, 1.15])
     sp = st.session_state["sc_stress_params"]
 
     with left:
-        scenario_name = st.text_input("Scenario Label", value=str(sp["name"]))
+        scenario_name = st.text_input(
+            "Scenario Label",
+            value=str(sp["name"]),
+            help="Give this scenario a memorable name so you can compare it against other saved scenarios below.",
+        )
         all_known = list(ASSET_DIRECTORY.keys())
         default_tickers = list(st.session_state["sc_portfolio_preset"].keys())
         chosen_assets = st.multiselect(
             "Select Portfolio Assets",
             options=all_known,
             default=[t for t in default_tickers if t in all_known] or ["SPY"],
+            help="Pick one or more assets to combine. Real historical cross-asset correlations are used when simulating paths.",
         )
-        custom_asset = st.text_input("Or add any custom ticker (optional)", value="", placeholder="e.g. AMD, VOO").strip().upper()
+        custom_asset = st.text_input(
+            "Add any custom ticker (optional)",
+            value="",
+            placeholder="e.g. AMD, VOO",
+            help="Enter any Yahoo Finance symbol not in the dropdown list to include it in your scenario.",
+        ).strip().upper()
         if custom_asset and custom_asset not in chosen_assets:
             chosen_assets.append(custom_asset)
 
@@ -647,17 +1024,37 @@ def render_scenario_studio_tab() -> None:
                         value=default_w,
                         step=5,
                         key=f"w_{sym}",
+                        help=f"Percentage allocation for {sym}. Weights are automatically normalized to 100%.",
                     )
                 )
 
         c_cap1, c_cap2, c_cap3 = st.columns(3)
         with c_cap1:
-            starting_capital = st.number_input("Starting Capital ($)", 500, 5_000_000, 10_000, step=1_000)
+            starting_capital = st.number_input(
+                "Starting Capital ($)",
+                500,
+                5_000_000,
+                10_000,
+                step=1_000,
+                help="Initial dollar amount invested on day 0.",
+            )
         with c_cap2:
-            monthly_dca = st.number_input("Monthly Add / DCA ($)", 0, 100_000, 0, step=250)
+            monthly_dca = st.number_input(
+                "Monthly Add / DCA ($)",
+                0,
+                100_000,
+                0,
+                step=250,
+                help="Optional dollar-cost averaging amount added every ~21 trading days (once per month).",
+            )
         with c_cap3:
             horizon_map = {"1 Week (5d)": 5, "1 Month (20d)": 20, "3 Months (60d)": 60, "6 Months (120d)": 120}
-            h_choice = st.selectbox("Scenario Horizon", list(horizon_map.keys()), index=2)
+            h_choice = st.selectbox(
+                "Scenario Horizon",
+                list(horizon_map.keys()),
+                index=2,
+                help="How far forward to simulate your portfolio.",
+            )
             horizon_days = horizon_map[h_choice]
 
     with right:
@@ -667,7 +1064,7 @@ def render_scenario_studio_tab() -> None:
             max_value=30.0,
             value=float(sp["drift"]),
             step=1.0,
-            help="Shift expected annualized returns up (bull tailwind) or down (recession headwind) relative to TimesFM's baseline.",
+            help="Adds a bull tailwind (+%) or recession drag (-%) on top of TimesFM's baseline daily return projection.",
         )
         vol_mult = st.slider(
             "Volatility / Risk Multiplier",
@@ -675,7 +1072,7 @@ def render_scenario_studio_tab() -> None:
             max_value=3.0,
             value=float(sp["vol"]),
             step=0.1,
-            help="1.0x uses TimesFM's calibrated volatility; 2.0x doubles daily swing sizes to stress-test turbulent markets.",
+            help="1.0x uses TimesFM's calibrated volatility. Raise to 1.5x–2.5x to test how your portfolio holds up in stormy markets.",
         )
         immediate_shock = st.slider(
             "Immediate Day-1 Shock (%)",
@@ -683,15 +1080,39 @@ def render_scenario_studio_tab() -> None:
             max_value=15.0,
             value=float(sp["shock"]),
             step=1.0,
-            help="Simulate an immediate gap drop or rally on day 1 (e.g. -20% sudden crash).",
+            help="Simulates a sudden opening gap drop (e.g., -20% surprise crash) or surge on Day 1.",
         )
-        use_stoploss = st.checkbox("Apply Portfolio Stop-Loss Guardrail (Exit to Cash if Drop Exceeds Threshold)", value=False)
-        stop_loss_val = st.slider("Stop-Loss Threshold (%)", 5.0, 30.0, 10.0, step=1.0) if use_stoploss else None
+        use_stoploss = st.checkbox(
+            "Apply Portfolio Stop-Loss Guardrail",
+            value=False,
+            help="If enabled, any simulated path that drops below this drawdown threshold automatically exits to cash (0% return) for the rest of the horizon.",
+        )
+        stop_loss_val = (
+            st.slider(
+                "Stop-Loss Threshold (%)",
+                5.0,
+                30.0,
+                10.0,
+                step=1.0,
+                help="Maximum peak-to-trough drop allowed before switching to cash.",
+            )
+            if use_stoploss
+            else None
+        )
 
     b1, b2, b3 = st.columns([1.6, 1.6, 1.0])
-    run_sc = b1.button("Simulate Scenario on GPU", type="primary", use_container_width=True)
-    save_sc = b2.button("Simulate & Save to Comparison", use_container_width=True)
-    if b3.button("Clear Saved", use_container_width=True):
+    run_sc = b1.button(
+        "Simulate Scenario on GPU",
+        type="primary",
+        use_container_width=True,
+        help="Run TimesFM 2.5 on your GPU and generate 1,500 correlated portfolio trajectories.",
+    )
+    save_sc = b2.button(
+        "Simulate & Save to Comparison",
+        use_container_width=True,
+        help="Run this scenario and add it to the Saved Scenario Comparison board below so you can compare multiple portfolios or stress tests side by side.",
+    )
+    if b3.button("Clear Saved", use_container_width=True, help="Remove all saved scenarios from the comparison board."):
         st.session_state["saved_scenarios"] = []
         st.session_state.pop("last_scenario_result", None)
         st.rerun()
@@ -717,7 +1138,6 @@ def render_scenario_studio_tab() -> None:
             st.session_state["last_scenario_result"] = res
             st.session_state["last_scenario_ohlcv"] = ohlcv_map
             if save_sc:
-                # Replace if same name exists, else append
                 existing = [s for s in st.session_state["saved_scenarios"] if s.name != res.name]
                 existing.append(res)
                 st.session_state["saved_scenarios"] = existing
@@ -731,10 +1151,12 @@ def render_scenario_studio_tab() -> None:
         net_lo = res.downside_10_final - res.total_contributed
         net_hi = res.upside_90_final - res.total_contributed
 
+        sc_tip = "Based on 1,500 correlated Monte Carlo paths whose daily drift and volatility come from TimesFM 2.5's live forecast plus your custom stress sliders."
         st.markdown(
             f"""
             <div class="exec-card">
-              <h4>Scenario Result: {res.name} <span style="color:#94A3B8; font-weight:400; font-size:0.86rem;">({alloc_summary} · {res.horizon_days} trading days)</span></h4>
+              <h4>Scenario Result: {html.escape(res.name)}{info_icon_html(sc_tip)}
+                  <span style="color:#94A3B8; font-weight:400; font-size:0.86rem; margin-left:8px;">({alloc_summary} · {res.horizon_days} trading days)</span></h4>
               <p>Starting with <b>${res.starting_capital:,.0f}</b> (total contributed: <b>${res.total_contributed:,.0f}</b>),
                  the median projected value is <b>${res.expected_final:,.0f} ({net_med:+,.0f})</b>, with a
                  <b>{res.prob_profit:.0f}%</b> modeled probability of finishing above your total contributions.
@@ -746,24 +1168,64 @@ def render_scenario_studio_tab() -> None:
         )
 
         k1, k2, k3, k4, k5 = st.columns(5)
-        k1.metric("Median Projected Value", f"${res.expected_final:,.0f}", f"{(net_med/res.total_contributed)*100:+.1f}%")
-        k2.metric("Downside Case (10th pct)", f"${res.downside_10_final:,.0f}", f"{net_lo:+,.0f}")
-        k3.metric("Upside Case (90th pct)", f"${res.upside_90_final:,.0f}", f"{net_hi:+,.0f}")
-        k4.metric("Probability of Profit", f"{res.prob_profit:.1f}%", "Above total contributed")
-        k5.metric("Typical / Severe Dip", f"{res.median_max_drawdown_pct:.1f}%", f"1-in-10 worst dip: {res.worst_10_drawdown_pct:.1f}%")
+        k1.metric(
+            "Median Projected Value",
+            f"${res.expected_final:,.0f}",
+            f"{(net_med/res.total_contributed)*100:+.1f}%",
+            help="Middle (50th percentile) ending dollar value across all 1,500 simulated paths.",
+        )
+        k2.metric(
+            "Downside Case (10th pct)",
+            f"${res.downside_10_final:,.0f}",
+            f"{net_lo:+,.0f}",
+            help="Bad-luck 1-in-10 ending value — 90% of simulated outcomes ended higher than this.",
+        )
+        k3.metric(
+            "Upside Case (90th pct)",
+            f"${res.upside_90_final:,.0f}",
+            f"{net_hi:+,.0f}",
+            help="Strong-market 9-in-10 ending value — top 10% of simulated outcomes exceeded this.",
+        )
+        k4.metric(
+            "Probability of Profit",
+            f"{res.prob_profit:.1f}%",
+            "Above total contributed",
+            help="Share of the 1,500 simulated scenarios that finished with more money than you put in.",
+        )
+        k5.metric(
+            "Typical / Severe Dip",
+            f"{res.median_max_drawdown_pct:.1f}%",
+            f"1-in-10 worst dip: {res.worst_10_drawdown_pct:.1f}%",
+            help="Median peak-to-trough drop during the scenario, plus the harsher 1-in-10 worst drawdown.",
+        )
 
+        section_title(
+            "Projected Portfolio Outcome Cone",
+            "Green line = median path. Inner blue band = middle 50% of outcomes (25th–75th pct). Outer band = 80% of outcomes (10th–90th pct). Dashed gray line = total dollars you contributed.",
+        )
         st.plotly_chart(scenario_fan_chart(res), use_container_width=True)
 
         if ohlcv_map:
             replay_df = historical_crisis_replay(res.weights, ohlcv_map, starting_capital=res.starting_capital)
             if not replay_df.empty:
-                st.markdown("#### Historical Stress Replay (How This Exact Portfolio Performed in Real Past Markets)")
-                st.dataframe(replay_df, use_container_width=True, hide_index=True)
+                section_title(
+                    "Historical Stress Replay (Real Past Markets)",
+                    "Shows how your exact portfolio weights would have actually performed during real past episodes like the 2022 bear market and the 2023–2024 rally.",
+                )
+                st.dataframe(
+                    replay_df,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config=column_help_config(list(replay_df.columns)),
+                )
 
     saved: list[PortfolioScenarioResult] = st.session_state["saved_scenarios"]
     if len(saved) >= 1:
         st.divider()
-        st.markdown(f"### Saved Scenario Comparison ({len(saved)} saved)")
+        section_title(
+            f"Saved Scenario Comparison ({len(saved)} saved)",
+            "Compare multiple portfolios or stress tests directly on the same chart. Error bars on the right show each scenario's 10th-to-90th percentile outcome range.",
+        )
         st.plotly_chart(compare_scenarios_chart(saved), use_container_width=True)
         comp_rows = [
             {
@@ -779,20 +1241,33 @@ def render_scenario_studio_tab() -> None:
             }
             for s in saved
         ]
-        st.dataframe(pd.DataFrame(comp_rows), use_container_width=True, hide_index=True)
+        comp_df = pd.DataFrame(comp_rows)
+        st.dataframe(
+            comp_df,
+            use_container_width=True,
+            hide_index=True,
+            column_config=column_help_config(list(comp_df.columns)),
+        )
 
 
 # =============================================================================
 # TAB 5: MODEL TRACK RECORD & QUANT LAB
 # =============================================================================
 def render_track_record_tab() -> None:
-    st.subheader("Model Track Record (11-Year Zero-Lookahead Validation)")
-    st.caption("Honest audit of how TimesFM 2.5 actually performed on real historical market regimes without peeking at future prices.")
+    st.subheader(
+        "Model Track Record (11-Year Zero-Lookahead Validation)",
+        help="Audits how accurately TimesFM 2.5 performed on 11 years of real historical data (2016–2026) under strict walk-forward rules where the model never sees future prices.",
+    )
 
     runs = list_saved_runs()
     if runs:
         run_names = [r.name for r in runs]
-        selected_name = st.selectbox("Saved Historical Validation Run", run_names, index=0)
+        selected_name = st.selectbox(
+            "Saved Historical Validation Run",
+            run_names,
+            index=0,
+            help="Select any previously completed walk-forward backtest saved in your local outputs/ folder.",
+        )
         run_dir = OUTPUTS_ROOT / selected_name
 
         @st.cache_data(show_spinner=False)
@@ -803,17 +1278,25 @@ def render_track_record_tab() -> None:
 
         c1, c2, c3, c4 = st.columns(4)
         with c1:
-            sel_ticker = st.selectbox("Asset", list(preds["ticker"].unique()), index=0)
+            sel_ticker = st.selectbox("Asset", list(preds["ticker"].unique()), index=0, help="Choose which tested ticker to inspect.")
         with c2:
-            invest_dollars = st.number_input("Test Capital ($)", 1_000, 1_000_000, 10_000, step=1_000)
+            invest_dollars = st.number_input("Test Capital ($)", 1_000, 1_000_000, 10_000, step=1_000, help="Starting dollar amount used to visualize historical strategy growth.")
         with c3:
             style_label = st.selectbox(
                 "Strategy Rule",
                 ["Invest when forecast > 0, Cash otherwise", "Long when > 0, Short when < 0"],
                 index=0,
+                help="Long/Flat stays in cash when the model predicts negative returns. Long/Short actively bets on drops as well.",
             )
         with c4:
-            cost_bps = st.slider("Trading Cost (bps)", 0.0, 25.0, 5.0, step=1.0)
+            cost_bps = st.slider(
+                "Trading Cost (bps)",
+                0.0,
+                25.0,
+                5.0,
+                step=1.0,
+                help="Simulated brokerage/slippage fee per trade in basis points (10 bps = 0.10%). Re-calculates instantly.",
+            )
 
         strat_mode = "long_flat" if style_label.startswith("Invest") else "long_short"
         strat_cfg = StrategyConfig(mode=strat_mode, signal_threshold=0.0, transaction_cost_bps=cost_bps)
@@ -824,10 +1307,11 @@ def render_track_record_tab() -> None:
             r = tfm_row.iloc[0]
             tfm_final = invest_dollars * (1.0 + float(r["cum_return"]))
             bh_final = invest_dollars * (1.0 + float(r["bh_cum_return"]))
+            rep_tip = "Strict walk-forward test: on every date t, TimesFM only saw past prices up to date t before predicting t+1..t+5."
             st.markdown(
                 f"""
                 <div class="exec-card">
-                  <h4>Validation Report Card: {sel_ticker} (2016–2026)</h4>
+                  <h4>Validation Report Card: {sel_ticker} (2016–2026){info_icon_html(rep_tip)}</h4>
                   <ul>
                     <li><b>Daily Direction Accuracy:</b> <b>{r['directional_accuracy']*100:.1f}%</b> (guessing next-day up/down direction).</li>
                     <li><b>Range Honesty (Key Strength):</b> TimesFM's 80% uncertainty band actually contained reality <b>{r['interval_80_coverage']*100:.1f}%</b> of the time.</li>
@@ -840,6 +1324,10 @@ def render_track_record_tab() -> None:
                 unsafe_allow_html=True,
             )
 
+        section_title(
+            "11-Year Dollar Growth & Drawdown Comparison",
+            "Top chart compares what $10,000 grew to under TimesFM, simple baselines, and Buy & Hold (after trading fees). Bottom chart shows temporary crash drops from each peak.",
+        )
         st.plotly_chart(
             equity_and_drawdown_chart(preds, sel_ticker, strat_cfg, starting_dollars=float(invest_dollars)),
             use_container_width=True,
@@ -847,31 +1335,44 @@ def render_track_record_tab() -> None:
 
         col_a, col_b = st.columns(2)
         with col_a:
+            section_title(
+                "Forecast Range Honesty (Calibration)",
+                "The closer a model's curve hugs the dashed diagonal line, the more trustworthy its upside/downside probability bands are.",
+            )
             st.plotly_chart(quantile_calibration_chart(overall_df, sel_ticker), use_container_width=True)
         with col_b:
             if not regime_df.empty:
+                section_title(
+                    "Performance Across Market Eras",
+                    "Compares risk-adjusted score (Sharpe ratio) across calm bull markets, the 2020 COVID shock, the 2022 bear market, and the 2023–2026 AI cycle.",
+                )
                 st.plotly_chart(
                     regime_comparison_chart(regime_df, "ann_sharpe", "Risk-Adjusted Score (Sharpe) by Market Era"),
                     use_container_width=True,
                 )
 
         with st.expander("Advanced Quant Metrics Table (MAE, RMSE, Spearman IC, Pinball Loss)"):
-            st.dataframe(overall_df, use_container_width=True, hide_index=True)
+            st.dataframe(
+                overall_df,
+                use_container_width=True,
+                hide_index=True,
+                column_config=column_help_config(list(overall_df.columns)),
+            )
 
     with st.expander("Run a New Walk-Forward Historical Backtest on Custom Tickers"):
         base_cfg: AppConfig = load_config(DEFAULT_CONFIG_PATH)
         r1, r2, r3 = st.columns(3)
         with r1:
-            tickers_str = st.text_input("Tickers", value="SPY, QQQ, AAPL", key="bt_tickers")
-            start_date = st.text_input("Start Date", value="2018-01-01", key="bt_start")
+            tickers_str = st.text_input("Tickers", value="SPY, QQQ, AAPL", key="bt_tickers", help="Comma-separated list of tickers to validate historically.")
+            start_date = st.text_input("Start Date", value="2018-01-01", key="bt_start", help="Historical start date (YYYY-MM-DD).")
         with r2:
-            target_type = st.selectbox("Target", ["log_return", "close", "realized_vol"], index=0, key="bt_target")
-            horizon = st.slider("Horizon (days)", 1, 20, 5, key="bt_h")
+            target_type = st.selectbox("Target", ["log_return", "close", "realized_vol"], index=0, key="bt_target", help="log_return = daily percentage returns (recommended); close = raw price; realized_vol = 20-day volatility.")
+            horizon = st.slider("Horizon (days)", 1, 20, 5, key="bt_h", help="How many trading days ahead each walk-forward step predicts.")
         with r3:
-            step_size = st.slider("Step Size (days)", 1, 20, 5, key="bt_step")
-            cost_bps_run = st.number_input("Trading Fee (bps)", 0.0, 50.0, 5.0, key="bt_cost")
+            step_size = st.slider("Step Size (days)", 1, 20, 5, key="bt_step", help="How many days to advance between consecutive walk-forward origins (5 = weekly non-overlapping steps).")
+            cost_bps_run = st.number_input("Trading Fee (bps)", 0.0, 50.0, 5.0, key="bt_cost", help="Simulated trading cost in basis points (5 bps = 0.05%).")
 
-        if st.button("Start Live Backtest on GPU", type="primary"):
+        if st.button("Start Live Backtest on GPU", type="primary", help="Run a strict zero-lookahead walk-forward benchmark on your GPU and save results to outputs/."):
             tickers = [t.strip().upper() for t in tickers_str.split(",") if t.strip()]
             cfg = base_cfg
             cfg.data.tickers = tickers
