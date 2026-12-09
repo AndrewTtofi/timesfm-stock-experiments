@@ -79,8 +79,15 @@ st.set_page_config(
 
 CUSTOM_CSS = """
 <style>
-  .block-container { padding-top: 1.4rem; padding-bottom: 2.5rem; max-width: 1420px; }
+  .block-container { padding-top: 3.2rem; padding-bottom: 2.5rem; max-width: 1420px; }
   h1, h2, h3 { letter-spacing: -0.02em; font-weight: 650; }
+  .status-pill-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin: 4px 0 10px 0;
+  }
   .pill {
     display: inline-flex;
     align-items: center;
@@ -89,9 +96,9 @@ CUSTOM_CSS = """
     border-radius: 999px;
     font-size: 0.78rem;
     font-weight: 600;
-    margin-left: 6px;
     border: 1px solid #1E293B;
     background: #111827;
+    white-space: nowrap;
   }
   .pill-green { border-color: rgba(16,185,129,0.5); color: #10B981; }
   .pill-blue { border-color: rgba(56,189,248,0.5); color: #38BDF8; }
@@ -415,26 +422,23 @@ def render_header() -> bool:
     mkt_tip = "Regular US stock trading is 9:30 AM – 4:00 PM New York time (Mon–Fri). Crypto like BTC-USD updates 24/7."
     acct_tip = "Switch between DEMO (Virtual Paper Money) and LIVE (Real Brokerage API) inside the Autopilot tab."
 
-    c1, c2 = st.columns([2.2, 2.5])
-    with c1:
-        st.markdown(
-            f"## TimesFM Market Intelligence {info_icon_html('Hover over any (i) icon across this dashboard for a plain-English explanation of what each metric, chart, or control does.', open_down=True)}",
-            unsafe_allow_html=True,
-        )
-        st.caption(
-            "Live probabilistic market analysis, plain-English Q&A, and custom portfolio scenario modeling powered by Google TimesFM 2.5."
-        )
-    with c2:
-        st.markdown(
-            f"""
-            <div style="text-align:right; padding-top:14px;">
-              <span class="pill" style="{acct_pill_style}">● {acct_pill_text}{info_icon_html(acct_tip, align_right=True, open_down=True)}</span>
-              <span class="pill pill-green">● {gpu_text}{info_icon_html(gpu_tip, align_right=True, open_down=True)}</span>
-              <span class="pill {mkt_cls}">● {mkt_text}{info_icon_html(mkt_tip, align_right=True, open_down=True)}</span>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
+    st.markdown(
+        f"## TimesFM Market Intelligence {info_icon_html('Hover over any (i) icon across this dashboard for a plain-English explanation of what each metric, chart, or control does.', open_down=True)}",
+        unsafe_allow_html=True,
+    )
+    st.caption(
+        "Live probabilistic market analysis, plain-English Q&A, and custom portfolio scenario modeling powered by Google TimesFM 2.5."
+    )
+    st.markdown(
+        f"""
+        <div class="status-pill-bar">
+          <span class="pill" style="{acct_pill_style}">● {acct_pill_text}{info_icon_html(acct_tip, align_right=False, open_down=True)}</span>
+          <span class="pill pill-green">● {gpu_text}{info_icon_html(gpu_tip, align_right=False, open_down=True)}</span>
+          <span class="pill {mkt_cls}">● {mkt_text}{info_icon_html(mkt_tip, align_right=False, open_down=True)}</span>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
     if is_live_acct:
         arm_msg = (
