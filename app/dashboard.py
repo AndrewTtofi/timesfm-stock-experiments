@@ -1728,6 +1728,7 @@ def main() -> None:
             section_title_fn=section_title,
             info_icon_fn=info_icon_html,
             column_help_fn=column_help_config,
+            get_forecaster_fn=get_fm,
         )
     elif active_tab == "Autopilot":
         render_autopilot_tab(

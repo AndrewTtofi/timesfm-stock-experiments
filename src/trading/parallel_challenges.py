@@ -1,0 +1,678 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+from app.analytics import asset_links
+from src.evaluation.prediction_ledger import LivePredictionLedger
+from src.models.timesfm_2p5 import TimesFM2p5Forecaster
+from src.trading.alerts import send_alert_message
+from src.trading.broker_bridge import fetch_realtime_quote, get_alpaca_account_info
+from src.trading.derivatives_paper import DerivativesPaperJournal
+from src.trading.derivatives_planner import (
+    FuturesPlannerInputs,
+    OptionsPlannerInputs,
+    generate_three_futures_plans,
+    generate_three_options_plans,
+)
+from src.trading.live_tracker import mark_derivatives_position_live
+from src.trading.planner import PlannerInputs, generate_three_recommended_plans
+
+DEFAULT_PARALLEL_DB = Path("data/parallel_challenges.db")
+
+
+@dataclass
+class EvaluatedChallenge:
+    id: int
+    name: str
+    asset_class: str  # "STOCKS" | "OPTIONS" | "FUTURES" | "GROWTH"
+    tracking_mode: str  # "ALPACA_DEMO" | "BASKET" | "DERIV_IDS"
+    discord_channel: str
+    status: str  # "ACTIVE" | "PAUSED" | "COMPLETED"
+    start_date: str
+    end_date: str
+    duration_days: int
+    day_number: int
+    days_remaining: int
+    progress_pct: float
+    initial_capital: float
+    current_value: float
+    invested_value: float
+    cash_value: float
+    pnl_dollars: float
+    return_pct: float
+    benchmark_ticker: str
+    benchmark_start_price: float
+    benchmark_live_price: float
+    benchmark_return_pct: float
+    alpha_vs_benchmark_pct: float
+    holdings_summary: str
+    holdings: list[dict[str, Any]]
+    goal_note: str
+
+
+class ParallelChallengeStore:
+    """SQLite store for running unlimited parallel Stocks, Options, and Futures experiments."""
+
+    def __init__(self, db_path: str | Path = DEFAULT_PARALLEL_DB) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS challenges (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    asset_class TEXT NOT NULL,
+                    tracking_mode TEXT NOT NULL,
+                    discord_channel TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'ACTIVE',
+                    start_date TEXT NOT NULL,
+                    end_date TEXT NOT NULL,
+                    duration_days INTEGER NOT NULL,
+                    initial_capital REAL NOT NULL,
+                    cash_reserve REAL NOT NULL DEFAULT 0.0,
+                    benchmark_ticker TEXT NOT NULL DEFAULT 'SPY',
+                    benchmark_start_price REAL NOT NULL DEFAULT 0.0,
+                    holdings_json TEXT NOT NULL DEFAULT '[]',
+                    deriv_ids_json TEXT NOT NULL DEFAULT '[]',
+                    goal_note TEXT NOT NULL DEFAULT ''
+                );
+                """
+            )
+
+    def create_challenge(
+        self,
+        name: str,
+        asset_class: str,
+        tracking_mode: str,
+        discord_channel: str,
+        duration_days: int,
+        initial_capital: float,
+        cash_reserve: float = 0.0,
+        benchmark_ticker: str = "SPY",
+        benchmark_start_price: float | None = None,
+        holdings: list[dict[str, Any]] | None = None,
+        deriv_ids: list[int] | None = None,
+        goal_note: str = "",
+        start_date_override: str | None = None,
+    ) -> int:
+        now = datetime.now(timezone.utc)
+        start_d = date.fromisoformat(start_date_override) if start_date_override else now.date()
+        end_d = start_d + timedelta(days=max(1, int(duration_days)))
+        bm_sym = benchmark_ticker.strip().upper() or "SPY"
+        if benchmark_start_price is None or benchmark_start_price <= 0:
+            bm_px, _ = fetch_realtime_quote(bm_sym, fallback=0.0)
+        else:
+            bm_px = float(benchmark_start_price)
+
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO challenges (
+                    created_at, name, asset_class, tracking_mode, discord_channel, status,
+                    start_date, end_date, duration_days, initial_capital, cash_reserve,
+                    benchmark_ticker, benchmark_start_price, holdings_json, deriv_ids_json, goal_note
+                ) VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now.strftime("%Y-%m-%d %H:%M UTC"),
+                    name.strip(),
+                    asset_class.upper(),
+                    tracking_mode.upper(),
+                    discord_channel.strip(),
+                    start_d.isoformat(),
+                    end_d.isoformat(),
+                    max(1, int(duration_days)),
+                    float(initial_capital),
+                    float(cash_reserve),
+                    bm_sym,
+                    round(bm_px, 2),
+                    json.dumps(holdings or [], default=str),
+                    json.dumps(deriv_ids or []),
+                    goal_note.strip(),
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def list_raw(self, status: str | None = None) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM challenges WHERE status = ? ORDER BY id ASC",
+                    (status.upper(),),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM challenges ORDER BY id ASC").fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["holdings"] = json.loads(d["holdings_json"])
+            except Exception:
+                d["holdings"] = []
+            try:
+                d["deriv_ids"] = json.loads(d["deriv_ids_json"])
+            except Exception:
+                d["deriv_ids"] = []
+            out.append(d)
+        return out
+
+    def set_status(self, challenge_id: int, status: str) -> None:
+        with self._connect() as conn:
+            conn.execute("UPDATE challenges SET status = ? WHERE id = ?", (status.upper(), int(challenge_id)))
+
+    def delete_challenge(self, challenge_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM challenges WHERE id = ?", (int(challenge_id),))
+
+
+def evaluate_all_challenges(
+    store: ParallelChallengeStore | None = None,
+    journal: DerivativesPaperJournal | None = None,
+    status_filter: str | None = None,
+    today_override: date | None = None,
+    price_cache: dict[str, float] | None = None,
+) -> list[EvaluatedChallenge]:
+    """Compute live mark-to-market equity, return %, and SPY Alpha across EVERY parallel challenge."""
+    st = store or ParallelChallengeStore()
+    dj = journal or DerivativesPaperJournal()
+    raw_list = st.list_raw(status=status_filter)
+    if not raw_list:
+        return []
+
+    p_cache: dict[str, float] = {} if price_cache is None else price_cache
+    today = today_override or datetime.now(timezone.utc).date()
+
+    # Load Derivatives Paper Book once
+    deriv_df = dj.list_positions()
+    deriv_by_id: dict[int, dict[str, Any]] = {}
+    if not deriv_df.empty:
+        for _, row in deriv_df.iterrows():
+            deriv_by_id[int(row["id"])] = row.to_dict()
+
+    # Cache Alpaca Demo snapshot once if needed
+    alp_cache: dict[str, Any] | None = None
+    if any(r["tracking_mode"] == "ALPACA_DEMO" for r in raw_list):
+        try:
+            alp_cache = get_alpaca_account_info("DEMO")
+        except Exception:
+            alp_cache = None
+
+    results: list[EvaluatedChallenge] = []
+    for r in raw_list:
+        cid = int(r["id"])
+        init_cap = float(r["initial_capital"])
+        dur = max(1, int(r["duration_days"]))
+        try:
+            start_d = date.fromisoformat(str(r["start_date"]))
+        except Exception:
+            start_d = today
+        elapsed = max((today - start_d).days, 0)
+        day_num = min(elapsed + 1, dur)
+        days_rem = max(dur - elapsed, 0)
+        prog_pct = round(min(max((elapsed / dur) * 100.0, 0.0), 100.0), 1)
+
+        bm_sym = str(r.get("benchmark_ticker") or "SPY").upper()
+        bm_start = float(r.get("benchmark_start_price") or 0.0)
+        if bm_sym not in p_cache:
+            p_cache[bm_sym] = fetch_realtime_quote(bm_sym, fallback=bm_start)[0]
+        bm_live = p_cache[bm_sym]
+        bm_ret = ((bm_live / bm_start) - 1.0) * 100.0 if bm_start > 0 else 0.0
+
+        mode = str(r["tracking_mode"]).upper()
+        holdings_eval: list[dict[str, Any]] = []
+        cur_val = init_cap
+        invested_val = 0.0
+        cash_val = float(r.get("cash_reserve") or 0.0)
+
+        if mode == "ALPACA_DEMO" and alp_cache is not None:
+            cur_val = float(alp_cache["equity"])
+            cash_val = float(alp_cache["cash"])
+            invested_val = max(cur_val - cash_val, 0.0)
+            for p in alp_cache.get("positions", []):
+                sym = str(p.get("symbol", "")).upper()
+                mv = float(p.get("market_value") or 0.0)
+                upl = float(p.get("unrealized_pl") or 0.0)
+                upl_pct = float(p.get("unrealized_plpc") or 0.0) * 100.0
+                holdings_eval.append(
+                    {
+                        "ticker": sym,
+                        "qty": round(float(p.get("qty") or 0.0), 4),
+                        "value": round(mv, 2),
+                        "pnl": round(upl, 2),
+                        "ret_pct": round(upl_pct, 2),
+                        "detail": f"{sym}: ${mv:,.0f} ({upl:+,.2f})",
+                    }
+                )
+        elif mode == "DERIV_IDS":
+            d_ids = [int(x) for x in r.get("deriv_ids", [])]
+            tot_pnl = 0.0
+            tot_res = 0.0
+            for did in d_ids:
+                pos = deriv_by_id.get(did)
+                if not pos:
+                    continue
+                out = mark_derivatives_position_live(pos, price_cache=p_cache)
+                tot_pnl += out.pnl_dollars
+                tot_res += out.invested
+                sym = str(pos["ticker"]).upper()
+                holdings_eval.append(
+                    {
+                        "ticker": sym,
+                        "strategy": str(pos.get("strategy", "")),
+                        "legs": str(pos.get("legs_summary", "")),
+                        "status": str(pos.get("status", "OPEN")),
+                        "invested": out.invested,
+                        "value": out.current_value,
+                        "pnl": out.pnl_dollars,
+                        "ret_pct": out.pnl_pct,
+                        "detail": f"{sym} {pos.get('strategy','')}: ${out.current_value:,.0f} ({out.pnl_dollars:+,.2f})",
+                    }
+                )
+            invested_val = tot_res
+            cash_val = max(init_cap - tot_res, 0.0)
+            cur_val = max(init_cap + tot_pnl, 0.0)
+        else:
+            # BASKET mode (Stocks / ETFs / Growth virtual basket marked live to Yahoo/IEX)
+            tot_mkt = 0.0
+            for h in r.get("holdings", []):
+                sym = str(h.get("ticker", "")).upper()
+                inv = float(h.get("dollars") or 0.0)
+                entry_p = float(h.get("entry_price") or 0.0)
+                shares = float(h.get("shares") or 0.0)
+                if not sym or inv <= 0:
+                    continue
+                if sym not in p_cache:
+                    p_cache[sym] = fetch_realtime_quote(sym, fallback=entry_p)[0]
+                live_p = p_cache[sym]
+                if shares > 0 and live_p > 0:
+                    mv = shares * live_p
+                elif entry_p > 0 and live_p > 0:
+                    mv = inv * (live_p / entry_p)
+                else:
+                    mv = inv
+                pnl_h = mv - inv
+                ret_h = (pnl_h / inv) * 100.0 if inv > 0 else 0.0
+                tot_mkt += mv
+                holdings_eval.append(
+                    {
+                        "ticker": sym,
+                        "invested": round(inv, 2),
+                        "entry": round(entry_p, 2),
+                        "live": round(live_p, 2),
+                        "value": round(mv, 2),
+                        "pnl": round(pnl_h, 2),
+                        "ret_pct": round(ret_h, 2),
+                        "detail": f"{sym}: ${mv:,.2f} ({pnl_h:+,.2f})",
+                    }
+                )
+            invested_val = tot_mkt
+            cur_val = tot_mkt + cash_val
+
+        pnl_d = cur_val - init_cap
+        ret_pct = (pnl_d / init_cap) * 100.0 if init_cap > 0 else 0.0
+        alpha = ret_pct - bm_ret
+        h_summary = " · ".join(str(x["detail"]) for x in holdings_eval[:5]) if holdings_eval else "100% Cash"
+
+        results.append(
+            EvaluatedChallenge(
+                id=cid,
+                name=str(r["name"]),
+                asset_class=str(r["asset_class"]),
+                tracking_mode=mode,
+                discord_channel=str(r["discord_channel"]),
+                status=str(r["status"]),
+                start_date=str(r["start_date"]),
+                end_date=str(r["end_date"]),
+                duration_days=dur,
+                day_number=day_num,
+                days_remaining=days_rem,
+                progress_pct=prog_pct,
+                initial_capital=round(init_cap, 2),
+                current_value=round(cur_val, 2),
+                invested_value=round(invested_val, 2),
+                cash_value=round(cash_val, 2),
+                pnl_dollars=round(pnl_d, 2),
+                return_pct=round(ret_pct, 2),
+                benchmark_ticker=bm_sym,
+                benchmark_start_price=round(bm_start, 2),
+                benchmark_live_price=round(bm_live, 2),
+                benchmark_return_pct=round(bm_ret, 2),
+                alpha_vs_benchmark_pct=round(alpha, 2),
+                holdings_summary=h_summary,
+                holdings=holdings_eval,
+                goal_note=str(r.get("goal_note") or ""),
+            )
+        )
+
+    return results
+
+
+def launch_full_parallel_suite(
+    forecaster: TimesFM2p5Forecaster,
+    store: ParallelChallengeStore | None = None,
+    journal: DerivativesPaperJournal | None = None,
+    ledger: LivePredictionLedger | None = None,
+) -> list[int]:
+    """Launch all 4 core parallel challenges (Alpaca $100k, Stocks $1k, Options $1k, Futures $10k) if not already running."""
+    st = store or ParallelChallengeStore()
+    dj = journal or DerivativesPaperJournal()
+    led = ledger or LivePredictionLedger()
+    existing_names = {r["name"] for r in st.list_raw(status="ACTIVE")}
+    today_s = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    spy_px, _ = fetch_realtime_quote("SPY", fallback=723.02)
+    created_ids: list[int] = []
+
+    # 1. Stocks/ETFs — Alpaca $100k Full-Auto Challenge
+    n1 = "Challenge #1 · Alpaca $100k Full-Auto (Stocks/ETFs)"
+    if n1 not in existing_names:
+        cid = st.create_challenge(
+            name=n1,
+            asset_class="STOCKS",
+            tracking_mode="ALPACA_DEMO",
+            discord_channel="stock_plans",
+            duration_days=30,
+            initial_capital=100_000.0,
+            benchmark_ticker="SPY",
+            benchmark_start_price=spy_px,
+            goal_note="24/5 Full-Auto Paper on Alpaca PA3AW00Z2 with server-side Bracket Stops & VIX/Fed Shields.",
+        )
+        created_ids.append(cid)
+
+    # 2. Stocks/ETFs — $1,000 Balanced Portfolio Challenge
+    n2 = "Challenge #2 · $1,000 Balanced ETF & Blue-Chip Plan"
+    if n2 not in existing_names:
+        s_plans = generate_three_recommended_plans(
+            PlannerInputs(amount=1_000.0, risk_appetite="Balanced", timeline_key="Medium-Term (3 Months / 60 trading days)"),
+            forecaster,
+        )
+        best_s = next((p for p in s_plans if p.is_best_match), s_plans[1])
+        h_list = [
+            {
+                "ticker": h.ticker,
+                "name": h.name,
+                "role": h.role,
+                "dollars": h.dollars,
+                "entry_price": h.current_price,
+                "shares": h.shares,
+                "stop_loss": h.stop_loss,
+                "target_price": h.target_price,
+            }
+            for h in best_s.holdings
+        ]
+        for h in best_s.holdings:
+            led.log_prediction(
+                ticker=h.ticker,
+                origin_date=today_s,
+                horizon_days=60,
+                spot_price=h.current_price,
+                pred_mid=h.current_price * (1.0 + h.projected_move_pct / 100.0),
+                pred_lo10=h.stop_loss,
+                pred_hi90=h.target_price,
+                source="parallel_stocks_1k",
+            )
+        cid = st.create_challenge(
+            name=n2,
+            asset_class="STOCKS",
+            tracking_mode="BASKET",
+            discord_channel="stock_plans",
+            duration_days=90,
+            initial_capital=1_000.0,
+            cash_reserve=0.0,
+            benchmark_ticker="SPY",
+            benchmark_start_price=spy_px,
+            holdings=h_list,
+            goal_note=f"{best_s.title} — testing a beginner $1,000 diversified stock/bond plan over 90 days.",
+        )
+        created_ids.append(cid)
+
+    # 3. Options — $1,000 Defined-Risk OptionsANIMAL Challenge
+    n3 = "Challenge #3 · $1,000 Defined-Risk Options (30–45 DTE)"
+    if n3 not in existing_names:
+        o_plans = generate_three_options_plans(
+            OptionsPlannerInputs(budget=1_000.0, risk_appetite="Balanced"),
+            forecaster,
+        )
+        best_o = next((p for p in o_plans if p.is_best_match), o_plans[1])
+        opt_ids: list[int] = []
+        for t in best_o.trades:
+            pid = dj.open_position(
+                asset_type="Options",
+                plan_title=f"{n3} · {best_o.title}",
+                ticker=t.ticker,
+                strategy=t.strategy,
+                direction=t.direction,
+                legs_summary=t.legs_summary,
+                expiration=t.expiration,
+                contracts=t.contracts,
+                entry_spot=t.spot_price,
+                capital_reserved=t.capital_required,
+                max_profit=t.max_profit,
+                max_loss=t.max_loss,
+                stop_level=t.tfm_lo10_price if t.direction == "Bullish" else t.tfm_hi90_price,
+                target_level=t.tfm_hi90_price if t.direction == "Bullish" else t.tfm_lo10_price,
+                management_rule=t.management_rule,
+            )
+            opt_ids.append(pid)
+            led.log_prediction(
+                ticker=t.ticker,
+                origin_date=today_s,
+                horizon_days=max(int(round(t.dte_calendar * 252 / 365)), 5),
+                spot_price=t.spot_price,
+                pred_mid=t.tfm_mid_price,
+                pred_lo10=t.tfm_lo10_price,
+                pred_hi90=t.tfm_hi90_price,
+                source="parallel_options_1k",
+            )
+        cid = st.create_challenge(
+            name=n3,
+            asset_class="OPTIONS",
+            tracking_mode="DERIV_IDS",
+            discord_channel="options",
+            duration_days=45,
+            initial_capital=1_000.0,
+            cash_reserve=best_o.cash_reserve,
+            benchmark_ticker="SPY",
+            benchmark_start_price=spy_px,
+            deriv_ids=opt_ids,
+            goal_note=f"{best_o.title} — 100% defined-risk vertical spreads with 50% profit / 21-DTE auto-exit.",
+        )
+        created_ids.append(cid)
+
+    # 4. Futures — $10,000 Margin-Safe CME Micro Futures Challenge
+    n4 = "Challenge #4 · $10,000 CME Micro Futures Trend"
+    if n4 not in existing_names:
+        f_plans = generate_three_futures_plans(
+            FuturesPlannerInputs(budget=10_000.0, risk_appetite="Balanced"),
+            forecaster,
+        )
+        best_f = next((p for p in f_plans if p.is_best_match), f_plans[1])
+        fut_ids: list[int] = []
+        for p in best_f.positions:
+            pid = dj.open_position(
+                asset_type="Futures",
+                plan_title=f"{n4} · {best_f.title}",
+                ticker=p.trade_symbol,
+                strategy=p.mode,
+                direction=p.side,
+                legs_summary=f"{p.side} {p.trade_symbol} @ ${p.entry_price:,.2f} (Notional ${p.notional_value:,.0f})",
+                expiration="Front-Month / Roll",
+                contracts=p.contracts,
+                entry_spot=p.entry_price,
+                capital_reserved=p.margin_required,
+                max_profit=p.dollar_gain_to_target,
+                max_loss=p.dollar_risk_to_stop,
+                stop_level=p.stop_price,
+                target_level=p.target_price,
+                management_rule=p.management_rule,
+            )
+            fut_ids.append(pid)
+            led.log_prediction(
+                ticker=p.root_symbol,
+                origin_date=today_s,
+                horizon_days=20,
+                spot_price=p.entry_price,
+                pred_mid=p.entry_price * (1.0 + p.tfm_move_pct / 100.0),
+                pred_lo10=min(p.stop_price, p.target_price),
+                pred_hi90=max(p.stop_price, p.target_price),
+                source="parallel_futures_10k",
+            )
+        cid = st.create_challenge(
+            name=n4,
+            asset_class="FUTURES",
+            tracking_mode="DERIV_IDS",
+            discord_channel="futures",
+            duration_days=30,
+            initial_capital=10_000.0,
+            cash_reserve=best_f.free_cash_buffer,
+            benchmark_ticker="SPY",
+            benchmark_start_price=spy_px,
+            deriv_ids=fut_ids,
+            goal_note=f"{best_f.title} — CME Micro Futures with hard bracket stops & >70% free margin cushion.",
+        )
+        created_ids.append(cid)
+
+    return created_ids
+
+
+def dispatch_all_parallel_challenges_to_discord(
+    label: str = "Parallel Experiments Update",
+    store: ParallelChallengeStore | None = None,
+    journal: DerivativesPaperJournal | None = None,
+    ledger: LivePredictionLedger | None = None,
+) -> dict[str, list[str]]:
+    """Post each challenge to its dedicated Discord channel (#stock-etf-plans, #options-desk, #futures-desk)
+    AND post the Head-to-Head Leaderboard to #model-leaderboard + Prediction Ledger to #prediction-ledger!
+    """
+    evals = evaluate_all_challenges(store=store, journal=journal, status_filter="ACTIVE")
+    led = ledger or LivePredictionLedger()
+    results: dict[str, list[str]] = {}
+    if not evals:
+        return results
+
+    # 1. Group challenges by their dedicated Discord channel and post per-channel detailed cards
+    by_channel: dict[str, list[EvaluatedChallenge]] = {}
+    for ev in evals:
+        by_channel.setdefault(ev.discord_channel, []).append(ev)
+
+    color_map = {"STOCKS": 0x10B981, "OPTIONS": 0x38BDF8, "FUTURES": 0xF59E0B, "GROWTH": 0xA78BFA}
+    for ch_key, items in by_channel.items():
+        fields = []
+        for ev in items:
+            mood = "🟢" if ev.pnl_dollars >= 0 else "🔴"
+            fields.append(
+                {
+                    "name": f"{mood} {ev.name} (Day {ev.day_number}/{ev.duration_days})",
+                    "value": (
+                        f"**Timeline:** `{ev.start_date}` → `{ev.end_date}` (`{ev.days_remaining}d left`)\n"
+                        f"**Initial:** `${ev.initial_capital:,.0f}` → **Now:** `${ev.current_value:,.2f}` "
+                        f"(`{ev.pnl_dollars:+,.2f}` / `{ev.return_pct:+.2f}%`)\n"
+                        f"**Invested / Safe Cash:** `${ev.invested_value:,.0f}` / `${ev.cash_value:,.0f}` · "
+                        f"**vs {ev.benchmark_ticker}:** `{ev.alpha_vs_benchmark_pct:+.2f}%`\n"
+                        f"**Holdings:** {ev.holdings_summary[:350]}"
+                    ),
+                    "inline": False,
+                }
+            )
+        top_cls = items[0].asset_class
+        payload = {
+            "username": f"TimesFM {top_cls.title()} Desk",
+            "embeds": [
+                {
+                    "title": f"📡 {label} · {top_cls.title()} Channel ({len(items)} Active)",
+                    "color": color_map.get(top_cls, 0x38BDF8),
+                    "fields": fields[:25],
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                }
+            ],
+        }
+        try:
+            results[ch_key] = send_alert_message(
+                f"{label} ({ch_key}): {len(items)} active challenge(s)",
+                discord_payload=payload,
+                channel=ch_key,
+            )
+        except Exception as exc:
+            results[ch_key] = [f"Error: {exc}"]
+
+    # 2. Master Head-to-Head Leaderboard posted to #model-leaderboard
+    ranked = sorted(evals, key=lambda x: x.return_pct, reverse=True)
+    medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣", "6️⃣"]
+    lb_lines = []
+    for idx, ev in enumerate(ranked):
+        m = medals[idx] if idx < len(medals) else f"#{idx + 1}"
+        lb_lines.append(
+            f"{m} **{ev.name}** (`{ev.asset_class}` · Day {ev.day_number}/{ev.duration_days})\n"
+            f"   `${ev.initial_capital:,.0f}` → `${ev.current_value:,.2f}` (**`{ev.return_pct:+.2f}%`** · `{ev.pnl_dollars:+,.2f}`) · Alpha vs {ev.benchmark_ticker}: **`{ev.alpha_vs_benchmark_pct:+.2f}%`**"
+        )
+    bm_ref = ranked[0]
+    lb_payload = {
+        "username": "TimesFM Challenge Leaderboard",
+        "embeds": [
+            {
+                "title": f"🏆 Parallel Experiments Leaderboard — {label}",
+                "description": (
+                    f"Tracking **{len(ranked)} live parallel challenges** simultaneously across Stocks, Options & Futures "
+                    f"vs. **{bm_ref.benchmark_ticker}** (`${bm_ref.benchmark_start_price:,.2f}` → `${bm_ref.benchmark_live_price:,.2f}`, `{bm_ref.benchmark_return_pct:+.2f}%`).\n\n"
+                    + "\n".join(lb_lines)
+                )[:4000],
+                "color": 0x10B981,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+        ],
+    }
+    try:
+        results["leaderboard"] = send_alert_message(
+            f"Leaderboard: {len(ranked)} parallel challenges",
+            discord_payload=lb_payload,
+            channel="leaderboard",
+        )
+    except Exception as exc:
+        results["leaderboard"] = [f"Error: {exc}"]
+
+    # 3. Prediction Ledger Scorecard posted to #prediction-ledger
+    sc = led.get_scorecard()
+    hit_txt = f"{sc['hit_rate_pct']:.1f}%" if sc.get("hit_rate_pct") is not None else "Pending maturation"
+    b80_txt = f"{sc['band_80_pct']:.1f}%" if sc.get("band_80_pct") is not None else "Pending maturation"
+    led_payload = {
+        "username": "TimesFM Prediction Ledger",
+        "embeds": [
+            {
+                "title": f"🎯 Live AI Prediction Report Card — {label}",
+                "description": (
+                    f"• **Total Logged Forecasts:** `{sc['total']}`\n"
+                    f"• **Pending Future Grading:** `{sc['pending']}`\n"
+                    f"• **Graded Against Real Outcomes:** `{sc['graded']}`\n"
+                    f"• **Direction Hit Rate:** `{hit_txt}` · **80% Range Honesty:** `{b80_txt}`"
+                ),
+                "color": 0xA78BFA,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+        ],
+    }
+    try:
+        results["prediction_ledger"] = send_alert_message(
+            f"Prediction Ledger: {sc['total']} logged, {sc['graded']} graded",
+            discord_payload=led_payload,
+            channel="prediction_ledger",
+        )
+    except Exception as exc:
+        results["prediction_ledger"] = [f"Error: {exc}"]
+
+    return results

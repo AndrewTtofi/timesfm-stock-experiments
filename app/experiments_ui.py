@@ -11,7 +11,16 @@ import streamlit as st
 
 from app.analytics import asset_links, asset_name
 from src.evaluation.prediction_ledger import LivePredictionLedger
+from src.models.timesfm_2p5 import TimesFM2p5Forecaster
+from src.trading.alerts import ALERT_CHANNELS, load_channel_webhooks
+from src.trading.autopilot_state import load_autopilot_config
 from src.trading.derivatives_paper import DerivativesPaperJournal
+from src.trading.derivatives_planner import (
+    FuturesPlannerInputs,
+    OptionsPlannerInputs,
+    generate_three_futures_plans,
+    generate_three_options_plans,
+)
 from src.trading.experiments_log import ExperimentsLog
 from src.trading.live_tracker import (
     LivePositionOutcome,
@@ -19,14 +28,15 @@ from src.trading.live_tracker import (
     mark_derivatives_position_live,
 )
 from src.trading.paper_broker import LocalPaperBroker
-from src.trading.plain_english import explain_position_eli5
-from src.trading.stop_simulator import replay_missed_stops_and_targets
-from src.trading.autopilot_state import load_autopilot_config
-from src.trading.challenge import (
-    compute_live_challenge_status,
-    load_challenge_config,
-    start_new_challenge,
+from src.trading.parallel_challenges import (
+    ParallelChallengeStore,
+    dispatch_all_parallel_challenges_to_discord,
+    evaluate_all_challenges,
+    launch_full_parallel_suite,
 )
+from src.trading.plain_english import explain_position_eli5
+from src.trading.planner import PlannerInputs, generate_three_recommended_plans
+from src.trading.stop_simulator import replay_missed_stops_and_targets
 
 OUTPUTS_ROOT = Path("outputs")
 
@@ -519,57 +529,169 @@ def render_experiments_tab(
     section_title_fn: Callable[[str, str], None],
     info_icon_fn: Callable[[str, bool], str],
     column_help_fn: Callable[[list[str]], dict[str, st.column_config.Column]],
+    get_forecaster_fn: Callable[[], TimesFM2p5Forecaster] | None = None,
 ) -> None:
     st.subheader(
-        "My Experiments & Live Paper Outcomes (Click Any Row for Right-Side Drawer or Modal)",
-        help="Unified command center showing your active 30-Day Challenge Scoreboard, EVERY adopted Paper Trade with live Invested → Current Value → P&L, plus EVERY generated plan, scenario, and market query you have ever run.",
+        "My Experiments & Parallel Challenges Arena (Stocks · Options · Futures)",
+        help="Run and monitor UNLIMITED parallel challenges across Stocks/ETFs, Options, and Futures simultaneously — each automatically routed to its own Discord channel and ranked head-to-head against SPY.",
     )
 
-    # --- Active Live Challenge Scoreboard ---
-    ch = compute_live_challenge_status()
-    ch_cfg = ch.config
-    pnl_col = "#10B981" if ch.pnl_dollars >= 0 else "#EF4444"
-    alpha_col = "#10B981" if ch.alpha_vs_benchmark_pct >= 0 else "#F59E0B"
-    bar_w = max(3.0, min(ch.progress_pct, 100.0))
-    st.markdown(
-        '<div class="exec-card" style="border-left-color:#10B981; background:#0C1622; margin-bottom:14px;">'
-        '<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:6px;">'
-        f'<span style="font-size:1.05rem; font-weight:800; color:#F8FAFC;">🏆 {html.escape(ch_cfg.name)}</span>'
-        f'<span style="background:#10B981; color:#0B0F17; padding:2px 10px; border-radius:999px; font-size:0.76rem; font-weight:800;">'
-        f'DAY {ch.day_number} OF {ch_cfg.duration_days} · {ch.days_remaining} DAYS LEFT</span></div>'
-        f'<div style="font-size:0.82rem; color:#94A3B8; margin-bottom:8px;">Timeline: <b>{html.escape(ch_cfg.start_date)}</b> → <b>{html.escape(ch_cfg.end_date)}</b> · Account: <b>{html.escape(ch_cfg.account_source)}</b> · Goal: {html.escape(ch_cfg.goal_note)}</div>'
-        '<div style="background:#1E293B; border-radius:999px; height:8px; width:100%; overflow:hidden; margin-bottom:10px;">'
-        f'<div style="background:linear-gradient(90deg,#10B981,#38BDF8); height:100%; width:{bar_w:.1f}%;"></div></div>'
-        '<div style="display:grid; grid-template-columns: repeat(4, 1fr); gap:8px;">'
-        '<div style="background:#0B1220; border:1px solid #1E293B; border-radius:8px; padding:8px 10px;">'
-        '<div style="font-size:0.74rem; color:#94A3B8;">Initial Investment</div>'
-        f'<div style="font-size:1.05rem; font-weight:800; color:#F8FAFC;">${ch_cfg.initial_capital:,.2f}</div>'
-        f'<div style="font-size:0.74rem; color:#94A3B8;">Invested now: ${ch.invested_value:,.0f} · Cash: ${ch.current_cash:,.0f}</div></div>'
-        '<div style="background:#0B1220; border:1px solid #1E293B; border-radius:8px; padding:8px 10px;">'
-        '<div style="font-size:0.74rem; color:#94A3B8;">Current Challenge Value</div>'
-        f'<div style="font-size:1.05rem; font-weight:800; color:{pnl_col};">${ch.current_equity:,.2f}</div>'
-        f'<div style="font-size:0.74rem; color:{pnl_col};">{ch.pnl_dollars:+,.2f} ({ch.return_pct:+.2f}%)</div></div>'
-        '<div style="background:#0B1220; border:1px solid #1E293B; border-radius:8px; padding:8px 10px;">'
-        f'<div style="font-size:0.74rem; color:#94A3B8;">{html.escape(ch_cfg.benchmark_ticker)} Benchmark</div>'
-        f'<div style="font-size:1.05rem; font-weight:800; color:#38BDF8;">{ch.benchmark_return_pct:+.2f}%</div>'
-        f'<div style="font-size:0.74rem; color:#94A3B8;">${ch_cfg.benchmark_start_price:,.2f} → ${ch.benchmark_live_price:,.2f}</div></div>'
-        '<div style="background:#0B1220; border:1px solid #1E293B; border-radius:8px; padding:8px 10px;">'
-        f'<div style="font-size:0.74rem; color:#94A3B8;">AI vs. {html.escape(ch_cfg.benchmark_ticker)}</div>'
-        f'<div style="font-size:1.05rem; font-weight:800; color:{alpha_col};">{ch.alpha_vs_benchmark_pct:+.2f}%</div>'
-        f'<div style="font-size:0.74rem; color:#CBD5E1;">{html.escape(ch.verdict_plain)}</div></div>'
-        '</div></div>',
-        unsafe_allow_html=True,
-    )
-    with st.expander("Start a New Challenge or Customize Initial Capital & Timeline", expanded=False):
-        nc1, nc2, nc3, nc4 = st.columns([1.8, 1.0, 1.0, 1.0])
-        c_name = nc1.text_input("Challenge Name", value=ch_cfg.name, key="ch_name_in")
-        c_days = nc2.number_input("Timeline (Days)", min_value=5, max_value=365, value=int(ch_cfg.duration_days), step=5, key="ch_days_in")
-        c_cap = nc3.number_input("Starting Capital ($)", min_value=100.0, max_value=10_000_000.0, value=float(ch_cfg.initial_capital), step=1000.0, key="ch_cap_in")
-        c_src = nc4.selectbox("Account Tracked", ["ALPACA_DEMO", "LOCAL_PAPER", "ALPACA_LIVE"], index=["ALPACA_DEMO", "LOCAL_PAPER", "ALPACA_LIVE"].index(ch_cfg.account_source if ch_cfg.account_source in ("ALPACA_DEMO", "LOCAL_PAPER", "ALPACA_LIVE") else "ALPACA_DEMO"), key="ch_src_in")
-        if st.button("Save / Start New Challenge Today", type="primary", key="ch_save_btn"):
-            start_new_challenge(name=c_name, duration_days=int(c_days), initial_capital=float(c_cap), account_source=c_src)
-            st.success(f"Started **{c_name}** (${c_cap:,.0f} · {int(c_days)} days)!")
+    # --- Parallel Challenges Arena (ALL Running Experiments Displayed Together!) ---
+    p_store = ParallelChallengeStore()
+    evals = evaluate_all_challenges(store=p_store)
+    configured_ch = load_channel_webhooks()
+
+    ab1, ab2, ab3 = st.columns([1.8, 1.8, 1.4])
+    if ab1.button(
+        "🚀 Launch All 4 Core Parallel Challenges (GPU)",
+        type="primary",
+        use_container_width=True,
+        key="par_launch_suite",
+        help="Launches Alpaca $100k Full-Auto + $1,000 Balanced ETFs + $1,000 Options Spreads + $10,000 CME Micro Futures simultaneously and logs all predictions.",
+    ):
+        if get_forecaster_fn is None:
+            st.error("Forecaster not available in this view.")
+        else:
+            with st.spinner("Launching all 4 parallel challenges on RTX 5080 GPU & posting to Discord channels..."):
+                new_ids = launch_full_parallel_suite(get_forecaster_fn(), store=p_store)
+                dispatch_all_parallel_challenges_to_discord("Parallel Suite Launched", store=p_store)
+            st.success(f"Parallel suite active ({len(new_ids)} new challenge(s) launched) and posted across your Discord channels!")
             st.rerun()
+
+    if ab2.button(
+        f"📣 Post All {len(evals)} Challenges & Leaderboard to Discord",
+        use_container_width=True,
+        disabled=(len(evals) == 0),
+        key="par_post_all_discord",
+        help="Dispatches Stocks -> #stock-etf-plans, Options -> #options-desk, Futures -> #futures-desk, Leaderboard -> #model-leaderboard, and Scorecard -> #prediction-ledger.",
+    ):
+        res_map = dispatch_all_parallel_challenges_to_discord("Live Multi-Channel Challenge Update", store=p_store)
+        summary = " · ".join(f"#{k}: {v[0]}" for k, v in res_map.items())
+        st.success(f"Dispatched across {len(res_map)} Discord channels! ({summary})")
+
+    ab3.metric(
+        "Connected Discord Channels",
+        f"{len(configured_ch)} / {len(ALERT_CHANNELS)}",
+        help="Dedicated per-topic Discord webhooks active in data/alert_settings.json.",
+    )
+
+    if not evals:
+        st.info("No parallel challenges active yet — click **🚀 Launch All 4 Core Parallel Challenges (GPU)** above to spin up Stocks, Options, and Futures side by side!")
+    else:
+        # 1. Head-to-Head Leaderboard Table
+        ranked = sorted(evals, key=lambda x: x.return_pct, reverse=True)
+        lb_rows = [
+            {
+                "Rank": f"#{i + 1}",
+                "Challenge": ev.name,
+                "Type": ev.asset_class,
+                "Discord Channel": f"#{ev.discord_channel}",
+                "Timeline": f"Day {ev.day_number}/{ev.duration_days} ({ev.days_remaining}d left)",
+                "Initial ($)": ev.initial_capital,
+                "Current ($)": ev.current_value,
+                "P&L ($)": ev.pnl_dollars,
+                "Return (%)": ev.return_pct,
+                "vs. SPY (%)": ev.alpha_vs_benchmark_pct,
+                "Status": ev.status,
+            }
+            for i, ev in enumerate(ranked)
+        ]
+        st.markdown("**🏆 Live Parallel Challenges Head-to-Head Leaderboard**")
+        st.dataframe(
+            pd.DataFrame(lb_rows),
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Initial ($)": st.column_config.NumberColumn("Initial ($)", format="$%.0f"),
+                "Current ($)": st.column_config.NumberColumn("Current ($)", format="$%.2f"),
+                "P&L ($)": st.column_config.NumberColumn("P&L ($)", format="$%.2f"),
+                "Return (%)": st.column_config.NumberColumn("Return (%)", format="%.2f%%"),
+                "vs. SPY (%)": st.column_config.NumberColumn("vs. SPY (%)", format="%.2f%%"),
+            },
+        )
+
+        # 2. Visual Grid of ALL Parallel Challenge Cards (2 per row)
+        cls_colors = {"STOCKS": "#10B981", "OPTIONS": "#38BDF8", "FUTURES": "#F59E0B", "GROWTH": "#A78BFA"}
+        for row_start in range(0, len(ranked), 2):
+            row_chunk = ranked[row_start : row_start + 2]
+            grid_cols = st.columns(2)
+            for c_idx, ev in enumerate(row_chunk):
+                accent = cls_colors.get(ev.asset_class, "#38BDF8")
+                pnl_col = "#10B981" if ev.pnl_dollars >= 0 else "#EF4444"
+                alpha_col = "#10B981" if ev.alpha_vs_benchmark_pct >= 0 else "#F59E0B"
+                bar_w = max(3.0, min(ev.progress_pct, 100.0))
+                with grid_cols[c_idx]:
+                    st.markdown(
+                        f'<div class="exec-card" style="border-left-color:{accent}; background:#0C1622; margin-bottom:8px;">'
+                        '<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:4px;">'
+                        f'<span style="font-size:0.96rem; font-weight:800; color:#F8FAFC;">{html.escape(ev.name)}</span>'
+                        f'<span style="background:{accent}; color:#0B0F17; padding:2px 8px; border-radius:999px; font-size:0.72rem; font-weight:800;">{html.escape(ev.asset_class)} · #{html.escape(ev.discord_channel)}</span></div>'
+                        f'<div style="font-size:0.79rem; color:#94A3B8; margin-bottom:6px;">Day <b>{ev.day_number}/{ev.duration_days}</b> ({ev.start_date} → {ev.end_date}) · {ev.days_remaining}d left</div>'
+                        '<div style="background:#1E293B; border-radius:999px; height:6px; width:100%; overflow:hidden; margin-bottom:8px;">'
+                        f'<div style="background:{accent}; height:100%; width:{bar_w:.1f}%;"></div></div>'
+                        '<div style="display:grid; grid-template-columns: repeat(3, 1fr); gap:6px; margin-bottom:6px;">'
+                        '<div style="background:#0B1220; border:1px solid #1E293B; border-radius:7px; padding:6px 8px;">'
+                        '<div style="font-size:0.70rem; color:#94A3B8;">Initial → Now</div>'
+                        f'<div style="font-size:0.90rem; font-weight:800; color:{pnl_col};">${ev.current_value:,.2f}</div>'
+                        f'<div style="font-size:0.70rem; color:#94A3B8;">Start: ${ev.initial_capital:,.0f}</div></div>'
+                        '<div style="background:#0B1220; border:1px solid #1E293B; border-radius:7px; padding:6px 8px;">'
+                        '<div style="font-size:0.70rem; color:#94A3B8;">Outcome (P&L)</div>'
+                        f'<div style="font-size:0.90rem; font-weight:800; color:{pnl_col};">{ev.pnl_dollars:+,.2f}</div>'
+                        f'<div style="font-size:0.70rem; color:{pnl_col};">{ev.return_pct:+.2f}%</div></div>'
+                        '<div style="background:#0B1220; border:1px solid #1E293B; border-radius:7px; padding:6px 8px;">'
+                        f'<div style="font-size:0.70rem; color:#94A3B8;">vs. {html.escape(ev.benchmark_ticker)}</div>'
+                        f'<div style="font-size:0.90rem; font-weight:800; color:{alpha_col};">{ev.alpha_vs_benchmark_pct:+.2f}%</div>'
+                        f'<div style="font-size:0.70rem; color:#94A3B8;">Invested: ${ev.invested_value:,.0f}</div></div>'
+                        '</div>'
+                        f'<div style="font-size:0.79rem; color:#CBD5E1; margin-bottom:4px;"><b>Holdings:</b> {html.escape(ev.holdings_summary[:220])}</div>'
+                        f'<div style="font-size:0.76rem; color:#94A3B8;">{html.escape(ev.goal_note)}</div>'
+                        '</div>',
+                        unsafe_allow_html=True,
+                    )
+                    b_pause, b_del = st.columns(2)
+                    toggle_lbl = "Pause" if ev.status == "ACTIVE" else "Resume"
+                    if b_pause.button(toggle_lbl, key=f"par_tog_{ev.id}", use_container_width=True):
+                        p_store.set_status(ev.id, "PAUSED" if ev.status == "ACTIVE" else "ACTIVE")
+                        st.rerun()
+                    if b_del.button("Remove Challenge", key=f"par_del_{ev.id}", use_container_width=True):
+                        p_store.delete_challenge(ev.id)
+                        st.rerun()
+
+    # 3. Add Unlimited Custom Parallel Challenges
+    with st.expander("➕ Add Another Parallel Challenge (Stocks, Options, or Futures)", expanded=False):
+        nc1, nc2, nc3, nc4, nc5 = st.columns([1.8, 1.1, 1.0, 1.0, 1.1])
+        c_name = nc1.text_input("Challenge Name", value="My Custom Growth Challenge", key="par_add_name")
+        c_type = nc2.selectbox("Asset Class", ["STOCKS", "OPTIONS", "FUTURES"], key="par_add_type")
+        c_cap = nc3.number_input("Starting Capital ($)", min_value=250.0, max_value=5_000_000.0, value=1_000.0, step=250.0, key="par_add_cap")
+        c_days = nc4.number_input("Timeline (Days)", min_value=7, max_value=365, value=30, step=5, key="par_add_days")
+        c_risk = nc5.selectbox("Risk Appetite", ["Conservative", "Balanced", "Growth", "Aggressive"], index=2, key="par_add_risk")
+        if st.button("Generate on GPU & Start Parallel Challenge", type="primary", key="par_add_btn"):
+            if get_forecaster_fn is None:
+                st.error("Forecaster not available.")
+            else:
+                fm = get_forecaster_fn()
+                dj_add = DerivativesPaperJournal()
+                with st.spinner(f"Building live {c_type} challenge on GPU..."):
+                    if c_type == "STOCKS":
+                        sp = generate_three_recommended_plans(PlannerInputs(amount=float(c_cap), risk_appetite=c_risk), fm)
+                        bp = next((p for p in sp if p.is_best_match), sp[1])
+                        hl = [{"ticker": h.ticker, "name": h.name, "dollars": h.dollars, "entry_price": h.current_price, "shares": h.shares} for h in bp.holdings]
+                        p_store.create_challenge(name=c_name, asset_class="STOCKS", tracking_mode="BASKET", discord_channel="stock_plans", duration_days=int(c_days), initial_capital=float(c_cap), holdings=hl, goal_note=f"{bp.title} ({c_risk})")
+                    elif c_type == "OPTIONS":
+                        op = generate_three_options_plans(OptionsPlannerInputs(budget=float(c_cap), risk_appetite=c_risk), fm)
+                        bo = next((p for p in op if p.is_best_match), op[1])
+                        oids = [dj_add.open_position("Options", f"{c_name} · {bo.title}", t.ticker, t.strategy, t.direction, t.legs_summary, t.expiration, t.contracts, t.spot_price, t.capital_required, t.max_profit, t.max_loss, t.tfm_lo10_price if t.direction == "Bullish" else t.tfm_hi90_price, t.tfm_hi90_price if t.direction == "Bullish" else t.tfm_lo10_price, t.management_rule) for t in bo.trades]
+                        p_store.create_challenge(name=c_name, asset_class="OPTIONS", tracking_mode="DERIV_IDS", discord_channel="options", duration_days=int(c_days), initial_capital=float(c_cap), cash_reserve=bo.cash_reserve, deriv_ids=oids, goal_note=f"{bo.title} ({c_risk})")
+                    else:
+                        fp = generate_three_futures_plans(FuturesPlannerInputs(budget=float(c_cap), risk_appetite=c_risk), fm)
+                        bf = next((p for p in fp if p.is_best_match), fp[1])
+                        fids = [dj_add.open_position("Futures", f"{c_name} · {bf.title}", p.trade_symbol, p.mode, p.side, f"{p.side} {p.trade_symbol} @ ${p.entry_price:,.2f}", "Front-Month / Roll", p.contracts, p.entry_price, p.margin_required, p.dollar_gain_to_target, p.dollar_risk_to_stop, p.stop_price, p.target_price, p.management_rule) for p in bf.positions]
+                        p_store.create_challenge(name=c_name, asset_class="FUTURES", tracking_mode="DERIV_IDS", discord_channel="futures", duration_days=int(c_days), initial_capital=float(c_cap), cash_reserve=bf.free_cash_buffer, deriv_ids=fids, goal_note=f"{bf.title} ({c_risk})")
+                    dispatch_all_parallel_challenges_to_discord(f"New Challenge Started: {c_name}", store=p_store)
+                st.success(f"Started **{c_name}** in parallel and posted to Discord!")
+                st.rerun()
+
+    st.divider()
 
     exp_log = ExperimentsLog()
     all_exps_df = exp_log.list_experiments()

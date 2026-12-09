@@ -274,3 +274,53 @@ def test_challenge_tracker_computes_days_return_and_alpha() -> None:
     assert abs(st.benchmark_return_pct - 2.0) < 1e-6
     assert abs(st.alpha_vs_benchmark_pct - 2.0) < 1e-6
     assert "BEATING" in st.verdict_plain
+
+
+def test_parallel_challenges_multi_asset_evaluation(tmp_path: Path) -> None:
+    from src.trading.parallel_challenges import ParallelChallengeStore, evaluate_all_challenges
+
+    store = ParallelChallengeStore(db_path=tmp_path / "par.db")
+    journal = DerivativesPaperJournal(db_path=tmp_path / "deriv.db")
+
+    # 1. Stock basket challenge ($1,000 -> +10%)
+    store.create_challenge(
+        name="Stocks $1k",
+        asset_class="STOCKS",
+        tracking_mode="BASKET",
+        discord_channel="stock_plans",
+        duration_days=30,
+        initial_capital=1_000.0,
+        benchmark_ticker="SPY",
+        benchmark_start_price=500.0,
+        holdings=[{"ticker": "AAPL", "dollars": 1_000.0, "entry_price": 100.0, "shares": 10.0}],
+        start_date_override="2026-12-09",
+    )
+    # 2. Options challenge ($1,000 -> +$150 realized = +15%)
+    oid = journal.open_position("Options", "Opt", "NVDA", "Bear Put Spread", "Bearish", "Long $130P/Short $120P", "2027-01-15", 1, 130.0, 400.0, 600.0, 400.0, 135.0, 120.0, "rule")
+    journal.close_position(oid, exit_spot=124.0, realized_pnl=150.0)
+    store.create_challenge(
+        name="Options $1k",
+        asset_class="OPTIONS",
+        tracking_mode="DERIV_IDS",
+        discord_channel="options",
+        duration_days=45,
+        initial_capital=1_000.0,
+        cash_reserve=600.0,
+        benchmark_ticker="SPY",
+        benchmark_start_price=500.0,
+        deriv_ids=[oid],
+        start_date_override="2026-12-09",
+    )
+
+    evals = evaluate_all_challenges(
+        store=store,
+        journal=journal,
+        today_override=date(2026, 12, 14),
+        price_cache={"SPY": 510.0, "AAPL": 110.0, "NVDA": 124.0},
+    )
+    assert len(evals) == 2
+    by_name = {e.name: e for e in evals}
+    assert abs(by_name["Stocks $1k"].return_pct - 10.0) < 1e-6
+    assert abs(by_name["Stocks $1k"].alpha_vs_benchmark_pct - 8.0) < 1e-6  # SPY +2%
+    assert abs(by_name["Options $1k"].return_pct - 15.0) < 1e-6
+    assert by_name["Options $1k"].discord_channel == "options"
