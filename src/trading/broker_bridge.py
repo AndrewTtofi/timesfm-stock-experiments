@@ -200,6 +200,23 @@ def submit_alpaca_order(
     side_l = side.strip().lower()
     whole_qty = int(notional_dollars // entry_price) if entry_price > 0 else 0
 
+    # On SELL, first cancel any open bracket/stop orders holding shares for this symbol so Alpaca doesn't reject with held_for_orders (403)
+    if side_l == "sell":
+        try:
+            open_r = requests.get(
+                f"{base_url}/orders",
+                headers=headers,
+                params={"status": "open", "symbols": sym},
+                timeout=8,
+            )
+            if open_r.ok and isinstance(open_r.json(), list):
+                for o in open_r.json():
+                    oid = o.get("id")
+                    if oid:
+                        requests.delete(f"{base_url}/orders/{oid}", headers=headers, timeout=6)
+        except Exception:
+            pass
+
     if side_l == "buy" and whole_qty >= 1 and stop_loss and take_profit and stop_loss < entry_price < take_profit:
         body: dict[str, object] = {
             "symbol": sym,
