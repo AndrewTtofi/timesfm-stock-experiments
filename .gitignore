@@ -24,6 +24,7 @@ env/
 *.parquet
 *.png
 !assets/*.png
+!assets/**/*.png
 *.jpg
 *.pdf
 
