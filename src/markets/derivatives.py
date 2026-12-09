@@ -407,6 +407,18 @@ def compute_option_payoff(
         be = strike_primary + debit
         prob_mode = "above"
         summary = f"Pay ${abs(net_cf):,.0f} debit (Long ${strike_primary:,.2f} / Short ${k2:,.2f} Call). Max profit ${max_profit:,.0f}; break-even ${be:,.2f}."
+    elif strategy == "Bear Put Spread":
+        # Long higher put (primary) + Short lower put (secondary)
+        k_short = strike_secondary if (strike_secondary is not None and strike_secondary < strike_primary) else strike_primary * 0.95
+        debit = max(premium_primary - premium_secondary, 0.05)
+        width = max(strike_primary - k_short, 0.5)
+        pnl = (np.maximum(strike_primary - grid, 0.0) - np.maximum(k_short - grid, 0.0) - debit) * mult
+        net_cf = -debit * mult
+        max_loss = -debit * mult
+        max_profit = max(width - debit, 0.05) * mult
+        be = strike_primary - debit
+        prob_mode = "below"
+        summary = f"Pay ${abs(net_cf):,.0f} debit (Long ${strike_primary:,.2f} / Short ${k_short:,.2f} Put). Max profit ${max_profit:,.0f}; break-even ${be:,.2f}."
     elif strategy == "Bull Put Spread (Credit)":
         # Short higher put (primary) + Long lower put (secondary)
         k_long = strike_secondary if (strike_secondary is not None and strike_secondary < strike_primary) else strike_primary * 0.95

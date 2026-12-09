@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from typing import Callable
 
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 
 from app.analytics import asset_links
@@ -12,6 +13,17 @@ from app.charts import compare_scenarios_chart, scenario_fan_chart
 from src.evaluation.prediction_ledger import LivePredictionLedger
 from src.models.timesfm_2p5 import TimesFM2p5Forecaster
 from src.trading.alerts import send_alert_message
+from src.trading.derivatives_paper import DerivativesPaperJournal
+from src.trading.derivatives_planner import (
+    FUTURES_TIMELINE_MAP,
+    OPTIONS_TIMELINE_MAP,
+    FuturesPlannerInputs,
+    OptionsPlannerInputs,
+    RecommendedFuturesPlan,
+    RecommendedOptionsPlan,
+    generate_three_futures_plans,
+    generate_three_options_plans,
+)
 from src.trading.paper_broker import LocalPaperBroker
 from src.trading.planner import (
     TIMELINE_MAP,
@@ -21,6 +33,9 @@ from src.trading.planner import (
 )
 
 
+# =============================================================================
+# DISCORD PAYLOAD BUILDERS
+# =============================================================================
 def _plan_discord_payload(plan: RecommendedPlan, inputs: PlannerInputs) -> dict[str, object]:
     sc = plan.scenario
     fields = [
@@ -53,7 +68,7 @@ def _plan_discord_payload(plan: RecommendedPlan, inputs: PlannerInputs) -> dict[
         "username": "TimesFM Investment Planner",
         "embeds": [
             {
-                "title": f"Recommended Plan: {plan.title} (${inputs.amount:,.0f})",
+                "title": f"Recommended Stock/ETF Plan: {plan.title} (${inputs.amount:,.0f})",
                 "description": f"{plan.why_this_plan}\n*(Educational research powered by Google TimesFM 2.5 — not financial advice.)*",
                 "color": 0x10B981,
                 "fields": fields[:25],
@@ -63,20 +78,252 @@ def _plan_discord_payload(plan: RecommendedPlan, inputs: PlannerInputs) -> dict[
     }
 
 
-def render_investment_planner_tab(
+def _options_discord_payload(plan: RecommendedOptionsPlan) -> dict[str, object]:
+    mp_str = "Unlimited" if plan.total_max_profit is None else f"${plan.total_max_profit:,.0f}"
+    fields = [
+        {
+            "name": "Options Plan Summary",
+            "value": (
+                f"**Budget:** `${plan.budget:,.0f}` · **Capital Deployed:** `${plan.capital_deployed:,.0f}` · "
+                f"**Cash Safe:** `${plan.cash_reserve:,.0f}`\n"
+                f"**Max Profit:** `{mp_str}` · **Defined Max Loss:** `${plan.total_max_loss:,.0f}` · "
+                f"**Avg Prob. Profit:** `{plan.avg_prob_profit:.0f}%`"
+            ),
+            "inline": False,
+        }
+    ]
+    for t in plan.trades:
+        links = asset_links(t.ticker)
+        t_mp = "Unlimited" if t.max_profit is None else f"${t.max_profit:,.0f}"
+        fields.append(
+            {
+                "name": f"{t.ticker} · {t.strategy} ({t.contracts}× · Exp {t.expiration})",
+                "value": (
+                    f"**Legs:** {t.legs_summary}\n"
+                    f"**Capital:** `${t.capital_required:,.0f}` · **Max Gain:** `{t_mp}` · **Max Loss:** `${t.max_loss:,.0f}` · **Prob:** `{t.prob_profit_pct:.0f}%`\n"
+                    f"**Rule:** {t.management_rule}\n"
+                    f"[Yahoo Finance]({links['yahoo']}) · [TradingView]({links['tradingview']})"
+                ),
+                "inline": False,
+            }
+        )
+    return {
+        "username": "TimesFM Options Planner",
+        "embeds": [
+            {
+                "title": f"Options Plan: {plan.title} (${plan.budget:,.0f})",
+                "description": f"{plan.why_this_plan}\n*(Educational research powered by Google TimesFM 2.5 — not financial advice.)*",
+                "color": 0x38BDF8,
+                "fields": fields[:25],
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+        ],
+    }
+
+
+def _futures_discord_payload(plan: RecommendedFuturesPlan) -> dict[str, object]:
+    fields = [
+        {
+            "name": "Futures Plan Summary",
+            "value": (
+                f"**Budget:** `${plan.budget:,.0f}` · **Margin/Capital Used:** `${plan.total_margin_used:,.0f}` · "
+                f"**Free Buffer:** `${plan.free_cash_buffer:,.0f}`\n"
+                f"**Notional:** `${plan.total_notional:,.0f}` (`{plan.effective_leverage:.2f}x`) · "
+                f"**Risk to Stops:** `-${plan.total_risk_to_stops:,.0f}` · **Target Gain:** `+${plan.total_target_gain:,.0f}`"
+            ),
+            "inline": False,
+        }
+    ]
+    for p in plan.positions:
+        links = asset_links(p.root_symbol)
+        qty_lbl = f"{p.contracts:.4f} sh" if "Proxy" in p.mode else f"{int(p.contracts)}×"
+        fields.append(
+            {
+                "name": f"{p.side} {p.trade_symbol} ({p.mode}) — {qty_lbl}",
+                "value": (
+                    f"**Entry:** `${p.entry_price:,.2f}` · **Stop:** `${p.stop_price:,.2f}` (`-${p.dollar_risk_to_stop:,.0f}`) · "
+                    f"**Target:** `${p.target_price:,.2f}` (`+${p.dollar_gain_to_target:,.0f}`)\n"
+                    f"**Rule:** {p.management_rule}\n"
+                    f"[Yahoo Finance]({links['yahoo']}) · [TradingView]({links['tradingview']})"
+                ),
+                "inline": False,
+            }
+        )
+    return {
+        "username": "TimesFM Futures Planner",
+        "embeds": [
+            {
+                "title": f"Futures Plan: {plan.title} (${plan.budget:,.0f})",
+                "description": f"{plan.margin_safety_note}\n*(Educational research powered by Google TimesFM 2.5 — not financial advice.)*",
+                "color": 0xF59E0B,
+                "fields": fields[:25],
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+        ],
+    }
+
+
+# =============================================================================
+# COMPACT PLOTLY CHARTS FOR OPTIONS & FUTURES COMPARISON
+# =============================================================================
+def _options_compare_chart(plans: list[RecommendedOptionsPlan]) -> go.Figure:
+    names = [p.title for p in plans]
+    deployed = [p.capital_deployed for p in plans]
+    cash_res = [p.cash_reserve for p in plans]
+    max_gains = [p.total_max_profit if p.total_max_profit is not None else p.total_max_loss * 2.0 for p in plans]
+    max_losses = [-p.total_max_loss for p in plans]
+
+    fig = go.Figure()
+    fig.add_trace(go.Bar(name="Max Profit ($)", x=names, y=max_gains, marker_color="#10B981"))
+    fig.add_trace(go.Bar(name="Max Loss ($)", x=names, y=max_losses, marker_color="#EF4444"))
+    fig.add_trace(go.Bar(name="Capital Deployed ($)", x=names, y=deployed, marker_color="#38BDF8"))
+    fig.add_trace(go.Bar(name="Cash Kept Safe ($)", x=names, y=cash_res, marker_color="#64748B"))
+    fig.update_layout(
+        barmode="group",
+        template="plotly_dark",
+        paper_bgcolor="#0E1117",
+        plot_bgcolor="#0E1117",
+        height=350,
+        margin=dict(l=30, r=20, t=35, b=30),
+        yaxis_title="USD ($)",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
+    )
+    return fig
+
+
+def _option_trade_payoff_chart(plan: RecommendedOptionsPlan) -> go.Figure:
+    fig = go.Figure()
+    colors = ["#10B981", "#38BDF8", "#F59E0B", "#A78BFA"]
+    for idx, t in enumerate(plan.trades):
+        pf = t.payoff
+        pct_grid = ((pf.price_grid / pf.spot_price) - 1.0) * 100.0
+        fig.add_trace(
+            go.Scatter(
+                x=pct_grid,
+                y=pf.pnl_grid,
+                mode="lines",
+                name=f"{t.ticker} {t.strategy} ({t.contracts}×)",
+                line=dict(width=2.6, color=colors[idx % len(colors)]),
+            )
+        )
+    fig.add_hline(y=0, line_dash="dash", line_color="#94A3B8", line_width=1)
+    fig.add_vline(x=0, line_dash="dot", line_color="#64748B", line_width=1)
+    fig.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="#0E1117",
+        plot_bgcolor="#0E1117",
+        height=340,
+        margin=dict(l=30, r=20, t=35, b=30),
+        xaxis_title="Underlying Move at Expiration (%)",
+        yaxis_title="Expiration Profit / Loss ($)",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
+    )
+    return fig
+
+
+def _futures_compare_chart(plans: list[RecommendedFuturesPlan]) -> go.Figure:
+    names = [p.title for p in plans]
+    fig = go.Figure()
+    fig.add_trace(go.Bar(name="Target Gain ($)", x=names, y=[p.total_target_gain for p in plans], marker_color="#10B981"))
+    fig.add_trace(go.Bar(name="Risk to Stops ($)", x=names, y=[-p.total_risk_to_stops for p in plans], marker_color="#EF4444"))
+    fig.add_trace(go.Bar(name="Margin / Capital Used ($)", x=names, y=[p.total_margin_used for p in plans], marker_color="#F59E0B"))
+    fig.add_trace(go.Bar(name="Free Cash Buffer ($)", x=names, y=[p.free_cash_buffer for p in plans], marker_color="#38BDF8"))
+    fig.update_layout(
+        barmode="group",
+        template="plotly_dark",
+        paper_bgcolor="#0E1117",
+        plot_bgcolor="#0E1117",
+        height=350,
+        margin=dict(l=30, r=20, t=35, b=30),
+        yaxis_title="USD ($)",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
+    )
+    return fig
+
+
+# =============================================================================
+# SHARED IN-APP DERIVATIVES PAPER BOOK PANEL
+# =============================================================================
+def _render_derivatives_paper_book(
+    asset_type: str,
+    section_title_fn: Callable[[str, str], None],
+) -> None:
+    journal = DerivativesPaperJournal()
+    df = journal.list_positions(asset_type=asset_type)
+    with st.expander(f"My In-App {asset_type} Paper Book ({len(df)} recorded positions)", expanded=not df.empty):
+        if df.empty:
+            st.caption(
+                f"No {asset_type.lower()} paper positions yet. Click **Adopt in {asset_type} Paper Book** above to manage and track any recommended plan right here."
+            )
+            return
+
+        open_df = df[df["status"] == "OPEN"]
+        closed_df = df[df["status"] == "CLOSED"]
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Open Positions", f"{len(open_df)}")
+        m2.metric("Capital / Margin Reserved", f"${open_df['capital_reserved'].sum():,.0f}" if not open_df.empty else "$0")
+        m3.metric("Closed Positions", f"{len(closed_df)}")
+        realized = float(closed_df["realized_pnl"].fillna(0).sum()) if not closed_df.empty else 0.0
+        m4.metric("Realized Paper P&L", f"${realized:+,.2f}")
+
+        show_cols = [
+            "id",
+            "status",
+            "plan_title",
+            "ticker",
+            "strategy",
+            "direction",
+            "legs_summary",
+            "expiration",
+            "contracts",
+            "capital_reserved",
+            "max_loss",
+            "realized_pnl",
+            "management_rule",
+        ]
+        st.dataframe(
+            df[show_cols],
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "id": st.column_config.NumberColumn("ID", format="%d"),
+                "contracts": st.column_config.NumberColumn("Qty", format="%.2f"),
+                "capital_reserved": st.column_config.NumberColumn("Capital ($)", format="$%.2f"),
+                "max_loss": st.column_config.NumberColumn("Max Loss ($)", format="$%.2f"),
+                "realized_pnl": st.column_config.NumberColumn("Realized P&L ($)", format="$%.2f"),
+            },
+        )
+
+        if not open_df.empty:
+            c1, c2, c3, c4 = st.columns([1.2, 1.2, 1.2, 1.2])
+            pos_ids = [int(x) for x in open_df["id"].tolist()]
+            close_id = c1.selectbox("Select Position ID to Close", pos_ids, key=f"close_id_{asset_type}")
+            exit_spot = c2.number_input("Exit Underlying Price ($)", min_value=0.0, value=0.0, step=1.0, key=f"exit_spot_{asset_type}")
+            realized_in = c3.number_input("Realized P&L ($)", value=0.0, step=10.0, key=f"exit_pnl_{asset_type}")
+            c4.write("")
+            c4.write("")
+            if c4.button("Mark Position Closed", key=f"close_btn_{asset_type}", use_container_width=True):
+                journal.close_position(close_id, exit_spot, realized_in)
+                st.success(f"Closed position #{close_id} with P&L ${realized_in:+,.2f}.")
+                st.rerun()
+
+        if st.button(f"Clear {asset_type} Paper Book", key=f"clear_book_{asset_type}"):
+            journal.clear_all(asset_type=asset_type)
+            st.info(f"Cleared {asset_type} Paper Book.")
+            st.rerun()
+
+
+# =============================================================================
+# MODE 1: STOCKS & ETFS 3-PLANNER
+# =============================================================================
+def _render_stocks_planner(
     get_forecaster_fn: Callable[[], TimesFM2p5Forecaster],
     section_title_fn: Callable[[str, str], None],
     info_icon_fn: Callable[[str, bool], str],
     column_help_fn: Callable[[list[str]], dict[str, st.column_config.Column]],
 ) -> None:
-    st.subheader(
-        "Personal Investment Planner (3 Tailored Plans · Managed 100% Inside the App)",
-        help="Tell the app how much you want to invest, your risk comfort, timeline, and preferences. TimesFM 2.5 scans live markets on your GPU and builds 3 complete, ready-to-adopt plans (Conservative, Balanced, Growth) with exact dollar amounts, realistic outcome ranges, and 1-click paper execution.",
-    )
-
-    # --- Step 1: User Inputs ---
     section_title_fn(
-        "1. Tell Us Your Goal, Budget & Risk Appetite",
+        "1. Tell Us Your Goal, Budget & Risk Appetite (Stocks & ETFs)",
         "All 3 plans automatically adapt their asset mix, cash buffer, and projected dollar ranges based on these inputs.",
     )
     i1, i2, i3, i4 = st.columns([1.2, 1.3, 1.5, 1.4])
@@ -154,7 +401,7 @@ def render_investment_planner_tab(
     )
 
     if st.button(
-        f"Generate 3 Recommended Plans for ${amount:,.0f} on GPU",
+        f"Generate 3 Stock/ETF Plans for ${amount:,.0f} on GPU",
         type="primary",
         use_container_width=True,
         key="pl_generate_btn",
@@ -175,14 +422,13 @@ def render_investment_planner_tab(
 
     if not plans:
         st.info(
-            "Enter your investment amount (e.g. **$1,000**), pick your risk appetite & timeline above, and click **Generate 3 Recommended Plans** to get 3 complete, ready-to-manage portfolios."
+            "Enter your investment amount (e.g. **$1,000**), pick your risk appetite & timeline above, and click **Generate 3 Stock/ETF Plans** to get 3 complete, ready-to-manage portfolios."
         )
         return
 
-    # --- Step 2: 3 Recommended Plan Cards Side-by-Side ---
     st.divider()
     section_title_fn(
-        f"2. Your 3 Tailored Plans (${last_inputs.amount:,.0f} · {TIMELINE_MAP[last_inputs.timeline_key]['label']})",
+        f"2. Your 3 Tailored Stock/ETF Plans (${last_inputs.amount:,.0f} · {TIMELINE_MAP[last_inputs.timeline_key]['label']})",
         "Every plan is constructed dynamically from live market trends and TimesFM 2.5 calibrated forecasts. The highlighted card best matches your stated risk appetite & goal.",
     )
 
@@ -220,18 +466,16 @@ def render_investment_planner_tab(
                 unsafe_allow_html=True,
             )
 
-    # Side-by-side visual comparison chart
     section_title_fn(
         "Visual Comparison: All 3 Plans Side-by-Side",
         "Left: projected median dollar paths over your timeline. Right: ending dollar value with 10th-to-90th percentile downside/upside bars.",
     )
     st.plotly_chart(compare_scenarios_chart([p.scenario for p in plans]), use_container_width=True)
 
-    # --- Step 3: Inspect & Manage Selected Plan 100% From the App ---
     st.divider()
     section_title_fn(
         "3. Choose a Plan to Inspect & Manage Directly in the App",
-        "Select any of the 3 plans below to see exact dollar/share orders, TimesFM stop-losses, clickable research links, historical crisis stress tests, and 1-click actions to execute or track it.",
+        "Select any of the 3 plans below to see exact dollar/share orders, TimesFM stop-losses, clickable research links, historical crisis stress tests, and 1-click actions.",
     )
 
     default_pick = next((i for i, p in enumerate(plans) if p.is_best_match), 1)
@@ -245,13 +489,13 @@ def render_investment_planner_tab(
     )
     chosen = next(p for p in plans if p.title == selected_title)
 
-    # Action bar — 100% managed from inside the app!
     a1, a2, a3, a4 = st.columns(4)
     if a1.button(
         f"Adopt in Paper Portfolio (${last_inputs.amount:,.0f})",
         type="primary",
         use_container_width=True,
-        help="Resets your built-in SQLite Local Paper Portfolio to this exact dollar amount and automatically executes all holdings with TimesFM stop-losses & targets — track live P&L anytime in Trade Desk & Paper!",
+        key="pl_adopt_stock",
+        help="Resets your built-in SQLite Local Paper Portfolio to this exact dollar amount and automatically executes all holdings with TimesFM stop-losses & targets.",
     ):
         broker = LocalPaperBroker()
         broker.reset_portfolio(last_inputs.amount)
@@ -278,12 +522,13 @@ def render_investment_planner_tab(
                 st.warning(f"Skipped {h.ticker}: {exc}")
         broker.get_snapshot(price_map, record_history=True)
         st.success(
-            f"Adopted **{chosen.title}** into your Local Paper Portfolio ({filled} holdings filled)! Open the **Trade Desk & Paper** tab to monitor live P&L, stop-losses, and audit logs."
+            f"Adopted **{chosen.title}** into your Local Paper Portfolio ({filled} holdings filled)! Open **Trade Desk & Paper** to monitor live P&L and stop-losses."
         )
 
     if a2.button(
         "Send All 3 to Scenario Studio",
         use_container_width=True,
+        key="pl_send_sc",
         help="Saves all 3 generated plans into Scenario Studio so you can apply custom crash or bull stress tests to them.",
     ):
         st.session_state["saved_scenarios"] = [p.scenario for p in plans]
@@ -293,7 +538,8 @@ def render_investment_planner_tab(
     if a3.button(
         "Log Plan to Prediction Ledger",
         use_container_width=True,
-        help="Locks today's TimesFM forecasts for every asset in this plan into your SQLite Prediction Ledger so the app automatically grades accuracy when your timeline ends.",
+        key="pl_log_ledger",
+        help="Locks today's TimesFM forecasts for every asset in this plan into your SQLite Prediction Ledger.",
     ):
         ledger = LivePredictionLedger()
         today_s = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -309,11 +555,12 @@ def render_investment_planner_tab(
                 pred_hi90=h.target_price,
                 source=f"planner_{chosen.plan_id}",
             )
-        st.success(f"Logged {len(chosen.holdings)} assets from **{chosen.title}** to your **Live Prediction Ledger** (visible under Model Track Record).")
+        st.success(f"Logged {len(chosen.holdings)} assets from **{chosen.title}** to your **Live Prediction Ledger**.")
 
     if a4.button(
         "Post Plan to Discord",
         use_container_width=True,
+        key="pl_post_discord",
         help="Posts this exact recommended plan (dollar allocations, shares, stop-losses, and clickable links) to your saved Discord Webhook.",
     ):
         payload = _plan_discord_payload(chosen, last_inputs)
@@ -326,7 +573,6 @@ def render_investment_planner_tab(
         except Exception as exc:
             st.error(f"Discord post failed: {exc}")
 
-    # Exact Holdings Order Breakdown Table
     st.markdown(f"**Execution Plan & Rules for {chosen.title}:**")
     st.markdown(f"- **Entry Guidance:** {chosen.entry_advice}")
     st.markdown(f"- **Ongoing Management:** {chosen.rebalance_advice}")
@@ -353,7 +599,7 @@ def render_investment_planner_tab(
     h_cfg = column_help_fn(list(h_df.columns))
     h_cfg.update(
         {
-            "Role": st.column_config.Column("Role", help="Job this holding plays inside your portfolio (core growth, safety bond, gold hedge, cash yield)."),
+            "Role": st.column_config.Column("Role", help="Job this holding plays inside your portfolio."),
             "Weight (%)": st.column_config.NumberColumn("Weight (%)", format="%.1f%%", help="Percentage of your investment allocated here."),
             "Allocate ($)": st.column_config.NumberColumn("Allocate ($)", format="$%.2f", help="Exact dollar amount to put into this asset."),
             "Live Price ($)": st.column_config.NumberColumn("Live Price ($)", format="$%.2f", help="Latest live market price from Yahoo Finance."),
@@ -364,7 +610,6 @@ def render_investment_planner_tab(
     )
     st.dataframe(h_df, use_container_width=True, hide_index=True, column_config=h_cfg)
 
-    # Outcome Cone + Historical Stress Replay side-by-side
     c_left, c_right = st.columns([1.45, 1.0])
     with c_left:
         section_title_fn(
@@ -384,3 +629,572 @@ def render_investment_planner_tab(
                 hide_index=True,
                 column_config=column_help_fn(list(chosen.crisis_replay.columns)),
             )
+
+
+# =============================================================================
+# MODE 2: OPTIONS 3-PLANNER
+# =============================================================================
+def _render_options_planner(
+    get_forecaster_fn: Callable[[], TimesFM2p5Forecaster],
+    section_title_fn: Callable[[str, str], None],
+    info_icon_fn: Callable[[str, bool], str],
+    column_help_fn: Callable[[list[str]], dict[str, st.column_config.Column]],
+) -> None:
+    section_title_fn(
+        "1. Configure Your Options Budget, Risk & Expiration Sweet Spot",
+        "TimesFM 2.5 scans live Yahoo Finance options chains and enforces strict defined-risk OptionsANIMAL sizing (zero naked shorts, cash kept in reserve, earnings & liquidity checks).",
+    )
+    o1, o2, o3, o4 = st.columns([1.2, 1.3, 1.5, 1.4])
+    with o1:
+        budget = st.number_input(
+            "Options Capital ($)",
+            min_value=250,
+            max_value=5_000_000,
+            value=1_000,
+            step=250,
+            key="opt_pl_budget",
+            help="Total account budget for options. Even $1,000 works cleanly using defined-risk $1–$5 vertical spreads while keeping cash in reserve.",
+        )
+        custom_str = st.text_input(
+            "Focus Tickers (optional)",
+            value="",
+            placeholder="e.g. SPY, AAPL, NVDA",
+            key="opt_pl_custom",
+            help="Leave blank to scan the top liquid ETFs & blue-chip stocks automatically, or enter comma-separated optionable tickers.",
+        )
+    with o2:
+        risk_appetite = st.selectbox(
+            "Your Risk Appetite",
+            ["Conservative", "Balanced", "Growth", "Aggressive"],
+            index=1,
+            key="opt_pl_risk",
+            help="Conservative highlights high-probability credit spreads with large cash reserves; Balanced highlights vertical spreads; Growth/Aggressive highlights directional upside.",
+        )
+        market_bias = st.selectbox(
+            "Market View",
+            ["Auto (Follow TimesFM)", "Bullish", "Neutral / Income", "Bearish"],
+            index=0,
+            key="opt_pl_bias",
+            help="Auto follows each asset's live TimesFM 2.5 forecast direction, or override with your own Bullish / Neutral / Bearish view.",
+        )
+    with o3:
+        timeline_key = st.selectbox(
+            "Target Expiration Window (DTE)",
+            list(OPTIONS_TIMELINE_MAP.keys()),
+            index=1,
+            key="opt_pl_timeline",
+            help="30–45 DTE is the OptionsANIMAL sweet spot for credit spreads and balanced verticals.",
+        )
+    with o4:
+        etfs_only = st.checkbox(
+            "Liquid ETFs Only (SPY/QQQ/IWM/GLD/TLT)",
+            value=False,
+            key="opt_pl_etfs",
+            help="Restricts options plans to diversified index/commodity/bond ETFs with zero single-company earnings risk.",
+        )
+        avoid_earnings = st.checkbox(
+            "Avoid Earnings Traps (OptionsANIMAL Rule)",
+            value=True,
+            key="opt_pl_no_earn",
+            help="Automatically skips individual stocks reporting earnings before expiration to prevent overnight binary gaps & IV crush.",
+        )
+
+    custom_list = [x.strip().upper() for x in custom_str.split(",") if x.strip()] if custom_str.strip() else None
+    o_inputs = OptionsPlannerInputs(
+        budget=float(budget),
+        risk_appetite=risk_appetite,
+        timeline_key=timeline_key,
+        market_bias=market_bias,
+        etfs_only=etfs_only,
+        avoid_earnings=avoid_earnings,
+        custom_tickers=custom_list,
+    )
+
+    if st.button(
+        f"Generate 3 Defined-Risk Options Plans for ${budget:,.0f} on GPU",
+        type="primary",
+        use_container_width=True,
+        key="opt_pl_gen_btn",
+        help="Runs batched TimesFM 2.5 GPU forecasts + fetches live Yahoo Finance options chains to select exact affordable strikes and spread widths.",
+    ):
+        forecaster = get_forecaster_fn()
+        with st.spinner("Scanning live options chains + running TimesFM 2.5 on GPU to build 3 defined-risk plans..."):
+            try:
+                opt_plans = generate_three_options_plans(o_inputs, forecaster)
+                st.session_state["opt_pl_plans"] = opt_plans
+                st.session_state["opt_pl_last_inputs"] = o_inputs
+            except Exception as exc:
+                st.error(f"Could not generate options plans: {exc}")
+                return
+
+    opt_plans: list[RecommendedOptionsPlan] = st.session_state.get("opt_pl_plans", [])
+    if not opt_plans:
+        st.info(
+            "Enter your options capital (e.g. **$1,000**), choose your risk comfort & DTE window, and click **Generate 3 Defined-Risk Options Plans**."
+        )
+        _render_derivatives_paper_book("Options", section_title_fn)
+        return
+
+    st.divider()
+    section_title_fn(
+        f"2. Your 3 Tailored Options Plans (${opt_plans[0].budget:,.0f})",
+        "Every trade uses real strikes from Yahoo Finance chains and strict defined risk (zero naked shorts). Free Yahoo options quotes are ~15 min delayed and blank overnight.",
+    )
+
+    cols = st.columns(3)
+    for idx, plan in enumerate(opt_plans):
+        badge_html = (
+            '<span style="background:#10B981; color:#0B0F17; padding:2px 9px; border-radius:999px; font-size:0.74rem; font-weight:800; margin-left:8px;">★ BEST MATCH</span>'
+            if plan.is_best_match
+            else ""
+        )
+        mp_txt = "Unlimited" if plan.total_max_profit is None else f"${plan.total_max_profit:,.0f}"
+        legs_html = "".join(
+            f"<li><b>{t.ticker}</b> {html.escape(t.strategy)} ({t.contracts}× · {t.dte_calendar}d) — <b>${t.capital_required:,.0f}</b></li>"
+            for t in plan.trades
+        )
+        tip = "Capital Deployed = exact debit paid or spread collateral required. Cash Kept Safe stays untouched in your account."
+        with cols[idx]:
+            st.markdown(
+                f"""
+                <div class="exec-card" style="border-left-color:{plan.accent_color}; min-height: 410px;">
+                  <h4>{html.escape(plan.title)}{badge_html}{info_icon_fn(tip, False)}</h4>
+                  <div style="color:#94A3B8; font-size:0.84rem; margin-bottom:10px;">{html.escape(plan.subtitle)}</div>
+                  <div style="background:#0B1220; border:1px solid #1E293B; border-radius:8px; padding:10px 12px; margin-bottom:10px; font-size:0.88rem;">
+                    <div><b>Deployed / Cash Safe:</b> <span style="color:{plan.accent_color}; font-weight:700;">${plan.capital_deployed:,.0f}</span> / ${plan.cash_reserve:,.0f}</div>
+                    <div><b>Max Profit / Max Loss:</b> <span style="color:#10B981;">{mp_txt}</span> / <span style="color:#EF4444;">-${plan.total_max_loss:,.0f}</span></div>
+                    <div><b>TimesFM Prob. of Profit:</b> <b>{plan.avg_prob_profit:.0f}%</b></div>
+                  </div>
+                  <p style="font-size:0.86rem; margin-bottom:8px;">{html.escape(plan.why_this_plan)}</p>
+                  <ul style="font-size:0.85rem; margin-top:4px;">{legs_html}</ul>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+    section_title_fn(
+        "Visual Comparison: Risk, Reward & Cash Cushion Across All 3 Options Plans",
+        "Green = Max Profit, Red = Defined Max Loss, Blue = Capital/Collateral Required, Gray = Untouched Cash Reserve.",
+    )
+    st.plotly_chart(_options_compare_chart(opt_plans), use_container_width=True)
+
+    st.divider()
+    section_title_fn(
+        "3. Inspect & Manage Your Selected Options Plan 100% Inside the App",
+        "Review exact strikes, expiration, liquidity grade, earnings check, expiration payoff curve, and 1-click paper execution.",
+    )
+    def_idx = next((i for i, p in enumerate(opt_plans) if p.is_best_match), 1)
+    pick_title = st.radio(
+        "Select Active Options Plan",
+        [p.title for p in opt_plans],
+        index=def_idx,
+        horizontal=True,
+        key="opt_pl_pick",
+    )
+    chosen = next(p for p in opt_plans if p.title == pick_title)
+
+    b1, b2, b3 = st.columns(3)
+    if b1.button(
+        f"Adopt in Options Paper Book (${chosen.capital_deployed:,.0f})",
+        type="primary",
+        use_container_width=True,
+        key="opt_pl_adopt",
+        help="Records every leg of this Options plan into your built-in SQLite Options Paper Book so you can track, manage, and close positions in-app.",
+    ):
+        journal = DerivativesPaperJournal()
+        for t in chosen.trades:
+            journal.open_position(
+                asset_type="Options",
+                plan_title=chosen.title,
+                ticker=t.ticker,
+                strategy=t.strategy,
+                direction=t.direction,
+                legs_summary=t.legs_summary,
+                expiration=t.expiration,
+                contracts=t.contracts,
+                entry_spot=t.spot_price,
+                capital_reserved=t.capital_required,
+                max_profit=t.max_profit,
+                max_loss=t.max_loss,
+                stop_level=t.tfm_lo10_price if t.direction == "Bullish" else t.tfm_hi90_price,
+                target_level=t.tfm_hi90_price if t.direction == "Bullish" else t.tfm_lo10_price,
+                management_rule=t.management_rule,
+            )
+        st.success(f"Adopted **{chosen.title}** ({len(chosen.trades)} trade(s)) into your In-App Options Paper Book below!")
+
+    if b2.button(
+        "Log Underlyings to Prediction Ledger",
+        use_container_width=True,
+        key="opt_pl_ledger",
+        help="Logs the TimesFM price cone for each underlying in this options plan into your Live Prediction Ledger.",
+    ):
+        ledger = LivePredictionLedger()
+        today_s = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        for t in chosen.trades:
+            ledger.log_prediction(
+                ticker=t.ticker,
+                origin_date=today_s,
+                horizon_days=max(int(round(t.dte_calendar * 252 / 365)), 5),
+                spot_price=t.spot_price,
+                pred_mid=t.tfm_mid_price,
+                pred_lo10=t.tfm_lo10_price,
+                pred_hi90=t.tfm_hi90_price,
+                source=f"options_planner_{chosen.plan_id}",
+            )
+        st.success(f"Logged {len(chosen.trades)} underlying forecast(s) to your **Live Prediction Ledger**.")
+
+    if b3.button(
+        "Post Options Plan to Discord",
+        use_container_width=True,
+        key="opt_pl_discord",
+        help="Sends the exact strikes, expiration, max profit/loss, and OptionsANIMAL exit rules to your Discord webhook.",
+    ):
+        payload = _options_discord_payload(chosen)
+        plain = f"{chosen.title}: " + "; ".join(f"{t.ticker} {t.strategy} {t.legs_summary}" for t in chosen.trades)
+        try:
+            statuses = send_alert_message(plain, discord_payload=payload)
+            st.info(" · ".join(statuses))
+        except Exception as exc:
+            st.error(f"Discord post failed: {exc}")
+
+    st.markdown(f"**Execution & OptionsANIMAL Management Rules for {chosen.title}:**")
+    st.markdown(f"- **Entry:** {chosen.entry_advice}")
+    st.markdown(f"- **Exit / Adjustment:** {chosen.exit_advice}")
+
+    rows = [
+        {
+            "Ticker": t.ticker,
+            "Strategy": t.strategy,
+            "Direction": t.direction,
+            "Research": t.yahoo_url,
+            "Expiration": f"{t.expiration} ({t.dte_calendar}d)",
+            "Contracts": t.contracts,
+            "Exact Strikes / Legs": t.legs_summary,
+            "Capital ($)": t.capital_required,
+            "Max Profit ($)": t.max_profit if t.max_profit is not None else float("nan"),
+            "Max Loss ($)": t.max_loss,
+            "Breakeven": t.breakeven_text,
+            "Prob. Profit (%)": t.prob_profit_pct,
+            "ATM IV (%)": t.atm_iv_pct,
+            "Liquidity": t.liquidity_grade,
+            "Earnings Check": t.earnings_warning,
+        }
+        for t in chosen.trades
+    ]
+    o_df = pd.DataFrame(rows)
+    o_cfg = column_help_fn(list(o_df.columns))
+    o_cfg.update(
+        {
+            "Contracts": st.column_config.NumberColumn("Contracts", format="%d"),
+            "Capital ($)": st.column_config.NumberColumn("Capital ($)", format="$%.2f", help="Exact debit paid or collateral required for this spread."),
+            "Max Profit ($)": st.column_config.NumberColumn("Max Profit ($)", format="$%.2f", help="Maximum gain at expiration (blank = uncapped on Long Call)."),
+            "Max Loss ($)": st.column_config.NumberColumn("Max Loss ($)", format="$%.2f", help="Hard defined worst-case loss."),
+            "Prob. Profit (%)": st.column_config.NumberColumn("Prob. Profit (%)", format="%.1f%%", help="Probability of finishing profitable under TimesFM's calibrated distribution."),
+            "ATM IV (%)": st.column_config.NumberColumn("ATM IV (%)", format="%.1f%%", help="Annualized at-the-money implied volatility."),
+        }
+    )
+    st.dataframe(o_df, use_container_width=True, hide_index=True, column_config=o_cfg)
+
+    section_title_fn(
+        f"{chosen.title} — Expiration P&L Payoff Profile",
+        "Shows exact profit or loss in USD at expiration across underlying percentage moves from -28% to +28%.",
+    )
+    st.plotly_chart(_option_trade_payoff_chart(chosen), use_container_width=True)
+    _render_derivatives_paper_book("Options", section_title_fn)
+
+
+# =============================================================================
+# MODE 3: FUTURES 3-PLANNER
+# =============================================================================
+def _render_futures_planner(
+    get_forecaster_fn: Callable[[], TimesFM2p5Forecaster],
+    section_title_fn: Callable[[str, str], None],
+    info_icon_fn: Callable[[str, bool], str],
+    column_help_fn: Callable[[list[str]], dict[str, st.column_config.Column]],
+) -> None:
+    section_title_fn(
+        "1. Configure Your Futures Capital, Leverage Guardrails & Horizon",
+        "TimesFM 2.5 scans global futures (Equity Indexes, Gold, Oil, Treasuries, CME Bitcoin) and automatically checks CME Micro/E-mini overnight margin rules. For accounts under $2,000, it safely maps to unlevered Futures ETF Proxies so you cannot be margin-called.",
+    )
+    f1, f2, f3, f4 = st.columns([1.2, 1.3, 1.5, 1.4])
+    with f1:
+        budget = st.number_input(
+            "Futures Account Capital ($)",
+            min_value=500,
+            max_value=5_000_000,
+            value=5_000,
+            step=500,
+            key="fut_pl_budget",
+            help="Enter $1,000 to see safe zero-margin-call Futures ETF Proxy plans, or $3,000–$50,000+ to size real CME Micro & E-mini Futures with safe overnight cash cushions.",
+        )
+    with f2:
+        risk_appetite = st.selectbox(
+            "Your Risk Appetite",
+            ["Conservative", "Balanced", "Growth", "Aggressive"],
+            index=1,
+            key="fut_pl_risk",
+            help="Controls margin cap, effective leverage, and which of the 3 plans is highlighted as your Best Match.",
+        )
+    with f3:
+        timeline_key = st.selectbox(
+            "Trading Horizon",
+            list(FUTURES_TIMELINE_MAP.keys()),
+            index=1,
+            key="fut_pl_timeline",
+            help="Forecast horizon used by TimesFM 2.5 to set directional bias, stop-losses, and profit targets.",
+        )
+    with f4:
+        allow_short = st.checkbox(
+            "Allow Short Positions (Two-Way Futures)",
+            value=True,
+            key="fut_pl_short",
+            help="When checked, futures plans can go SHORT on contracts where TimesFM projects a negative return.",
+        )
+        include_comm = st.checkbox(
+            "Include Gold & Crude Oil Futures",
+            value=True,
+            key="fut_pl_comm",
+            help="Includes COMEX Gold (MGC/GC) and NYMEX Crude Oil (MCL/CL) for inflation & macro diversification.",
+        )
+        include_crypto = st.checkbox(
+            "Include CME Bitcoin Futures (MBT/BTC)",
+            value=False,
+            key="fut_pl_crypto",
+            help="Optionally includes regulated CME Micro Bitcoin Futures (high volatility).",
+        )
+
+    f_inputs = FuturesPlannerInputs(
+        budget=float(budget),
+        risk_appetite=risk_appetite,
+        timeline_key=timeline_key,
+        allow_short=allow_short,
+        include_commodities=include_comm,
+        include_crypto_futures=include_crypto,
+    )
+
+    if st.button(
+        f"Generate 3 Margin-Safe Futures Plans for ${budget:,.0f} on GPU",
+        type="primary",
+        use_container_width=True,
+        key="fut_pl_gen_btn",
+        help="Runs batched TimesFM 2.5 GPU forecasts across global futures and computes exact Micro/Mini contracts, overnight margin buffers, and bracket stop/target levels.",
+    ):
+        forecaster = get_forecaster_fn()
+        with st.spinner("Scanning global futures with TimesFM 2.5 on GPU & sizing margin-safe plans..."):
+            try:
+                fut_plans = generate_three_futures_plans(f_inputs, forecaster)
+                st.session_state["fut_pl_plans"] = fut_plans
+                st.session_state["fut_pl_last_inputs"] = f_inputs
+            except Exception as exc:
+                st.error(f"Could not generate futures plans: {exc}")
+                return
+
+    fut_plans: list[RecommendedFuturesPlan] = st.session_state.get("fut_pl_plans", [])
+    if not fut_plans:
+        st.info(
+            "Enter your capital (try **$1,000** for safe ETF Proxies or **$5,000–$15,000** for real CME Micro Futures) and click **Generate 3 Margin-Safe Futures Plans**."
+        )
+        _render_derivatives_paper_book("Futures", section_title_fn)
+        return
+
+    st.divider()
+    if any(p.uses_etf_proxy for p in fut_plans):
+        st.warning(fut_plans[0].margin_safety_note)
+
+    section_title_fn(
+        f"2. Your 3 Tailored Futures Plans (${fut_plans[0].budget:,.0f})",
+        "Every plan calculates real notional exposure, effective leverage, overnight initial margin, free cash cushion, and TimesFM bracket stop-losses.",
+    )
+
+    cols = st.columns(3)
+    for idx, plan in enumerate(fut_plans):
+        badge_html = (
+            '<span style="background:#10B981; color:#0B0F17; padding:2px 9px; border-radius:999px; font-size:0.74rem; font-weight:800; margin-left:8px;">★ BEST MATCH</span>'
+            if plan.is_best_match
+            else ""
+        )
+        pos_html = "".join(
+            f"<li><b>{p.side} {p.trade_symbol}</b> ({'%.2f sh' % p.contracts if 'Proxy' in p.mode else '%d×' % int(p.contracts)}) — Margin/Cap <b>${p.margin_required:,.0f}</b></li>"
+            for p in plan.positions
+        )
+        tip = "Effective Leverage = Total Notional Exposure ÷ Your Account Capital. Always keep a large free-cash buffer for overnight futures swings."
+        with cols[idx]:
+            st.markdown(
+                f"""
+                <div class="exec-card" style="border-left-color:{plan.accent_color}; min-height: 410px;">
+                  <h4>{html.escape(plan.title)}{badge_html}{info_icon_fn(tip, False)}</h4>
+                  <div style="color:#94A3B8; font-size:0.84rem; margin-bottom:10px;">{html.escape(plan.subtitle)}</div>
+                  <div style="background:#0B1220; border:1px solid #1E293B; border-radius:8px; padding:10px 12px; margin-bottom:10px; font-size:0.88rem;">
+                    <div><b>Margin / Free Buffer:</b> <span style="color:{plan.accent_color}; font-weight:700;">${plan.total_margin_used:,.0f}</span> / ${plan.free_cash_buffer:,.0f}</div>
+                    <div><b>Notional (Leverage):</b> ${plan.total_notional:,.0f} (<b>{plan.effective_leverage:.2f}×</b>)</div>
+                    <div><b>Stop Risk / Target:</b> <span style="color:#EF4444;">-${plan.total_risk_to_stops:,.0f}</span> / <span style="color:#10B981;">+${plan.total_target_gain:,.0f}</span> · <b>Prob:</b> {plan.avg_prob_profit:.0f}%</div>
+                  </div>
+                  <p style="font-size:0.86rem; margin-bottom:8px;">{html.escape(plan.why_this_plan)}</p>
+                  <ul style="font-size:0.85rem; margin-top:4px;">{pos_html}</ul>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+    section_title_fn(
+        "Visual Comparison: Stop Risk, Target Gain & Margin Cushion",
+        "Green = Target Gain, Red = Dollar Risk to Stop-Loss, Amber = Margin/Capital Used, Blue = Free Cash Buffer.",
+    )
+    st.plotly_chart(_futures_compare_chart(fut_plans), use_container_width=True)
+
+    st.divider()
+    section_title_fn(
+        "3. Inspect & Manage Your Selected Futures Plan 100% Inside the App",
+        "Review exact contract sizing, entry, bracket stop-loss, profit target, and 1-click paper execution.",
+    )
+    def_idx = next((i for i, p in enumerate(fut_plans) if p.is_best_match), 1)
+    pick_title = st.radio(
+        "Select Active Futures Plan",
+        [p.title for p in fut_plans],
+        index=def_idx,
+        horizontal=True,
+        key="fut_pl_pick",
+    )
+    chosen = next(p for p in fut_plans if p.title == pick_title)
+
+    st.info(chosen.margin_safety_note)
+
+    b1, b2, b3 = st.columns(3)
+    if b1.button(
+        f"Adopt in Futures Paper Book (${chosen.total_margin_used:,.0f})",
+        type="primary",
+        use_container_width=True,
+        key="fut_pl_adopt",
+        help="Saves every contract (or ETF proxy leg) in this Futures plan into your built-in SQLite Futures Paper Book for tracking and closing inside the app.",
+    ):
+        journal = DerivativesPaperJournal()
+        for p in chosen.positions:
+            journal.open_position(
+                asset_type="Futures",
+                plan_title=chosen.title,
+                ticker=p.trade_symbol,
+                strategy=p.mode,
+                direction=p.side,
+                legs_summary=f"{p.side} {p.trade_symbol} @ ${p.entry_price:,.2f} (Notional ${p.notional_value:,.0f})",
+                expiration="Front-Month / Roll",
+                contracts=p.contracts,
+                entry_spot=p.entry_price,
+                capital_reserved=p.margin_required,
+                max_profit=p.dollar_gain_to_target,
+                max_loss=p.dollar_risk_to_stop,
+                stop_level=p.stop_price,
+                target_level=p.target_price,
+                management_rule=p.management_rule,
+            )
+        st.success(f"Adopted **{chosen.title}** ({len(chosen.positions)} position(s)) into your In-App Futures Paper Book below!")
+
+    if b2.button(
+        "Log Futures to Prediction Ledger",
+        use_container_width=True,
+        key="fut_pl_ledger",
+        help="Logs the TimesFM forecasts for these futures roots into your Live Prediction Ledger.",
+    ):
+        ledger = LivePredictionLedger()
+        today_s = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        last_fi: FuturesPlannerInputs = st.session_state.get("fut_pl_last_inputs", f_inputs)
+        h_days = int(FUTURES_TIMELINE_MAP[last_fi.timeline_key]["days"])
+        for p in chosen.positions:
+            pred_mid = p.entry_price * (1.0 + p.tfm_move_pct / 100.0)
+            ledger.log_prediction(
+                ticker=p.root_symbol,
+                origin_date=today_s,
+                horizon_days=h_days,
+                spot_price=p.entry_price,
+                pred_mid=pred_mid,
+                pred_lo10=min(p.stop_price, p.target_price),
+                pred_hi90=max(p.stop_price, p.target_price),
+                source=f"futures_planner_{chosen.plan_id}",
+            )
+        st.success(f"Logged {len(chosen.positions)} futures forecast(s) to your **Live Prediction Ledger**.")
+
+    if b3.button(
+        "Post Futures Plan to Discord",
+        use_container_width=True,
+        key="fut_pl_discord",
+        help="Posts the exact contracts, margin cushion, stops, and targets to your saved Discord webhook.",
+    ):
+        payload = _futures_discord_payload(chosen)
+        plain = f"{chosen.title}: " + "; ".join(f"{p.side} {p.trade_symbol} ({p.mode})" for p in chosen.positions)
+        try:
+            statuses = send_alert_message(plain, discord_payload=payload)
+            st.info(" · ".join(statuses))
+        except Exception as exc:
+            st.error(f"Discord post failed: {exc}")
+
+    st.markdown(f"**Execution & Risk Management Rules for {chosen.title}:**")
+    st.markdown(f"- **Entry:** {chosen.entry_advice}")
+    st.markdown(f"- **Risk & Margin Rule:** {chosen.risk_advice}")
+
+    f_rows = [
+        {
+            "Contract": p.trade_symbol,
+            "Instrument": p.instrument_name,
+            "Mode": p.mode,
+            "Side": p.side,
+            "Research": p.yahoo_url,
+            "Qty": p.contracts,
+            "Entry ($)": p.entry_price,
+            "Notional ($)": p.notional_value,
+            "Margin / Cap ($)": p.margin_required,
+            "Stop ($)": p.stop_price,
+            "Risk to Stop ($)": p.dollar_risk_to_stop,
+            "Target ($)": p.target_price,
+            "Target Gain ($)": p.dollar_gain_to_target,
+            "Prob. Profit (%)": p.prob_profit_pct,
+            "Trend": p.trend,
+        }
+        for p in chosen.positions
+    ]
+    f_df = pd.DataFrame(f_rows)
+    f_cfg = column_help_fn(list(f_df.columns))
+    f_cfg.update(
+        {
+            "Qty": st.column_config.NumberColumn("Qty", format="%.2f", help="Contracts (for Micro/E-mini Futures) or fractional shares (for ETF Proxy)."),
+            "Entry ($)": st.column_config.NumberColumn("Entry ($)", format="$%.2f"),
+            "Notional ($)": st.column_config.NumberColumn("Notional ($)", format="$%.0f", help="Total market value controlled by this position."),
+            "Margin / Cap ($)": st.column_config.NumberColumn("Margin / Cap ($)", format="$%.0f", help="Estimated overnight initial margin (or cash allocated for ETF proxy)."),
+            "Stop ($)": st.column_config.NumberColumn("Stop ($)", format="$%.2f", help="Hard bracket stop-loss price."),
+            "Risk to Stop ($)": st.column_config.NumberColumn("Risk to Stop ($)", format="$%.0f", help="Estimated dollar loss if stopped out at the stop price."),
+            "Target ($)": st.column_config.NumberColumn("Target ($)", format="$%.2f", help="TimesFM upside/downside profit target."),
+            "Target Gain ($)": st.column_config.NumberColumn("Target Gain ($)", format="$%.0f", help="Estimated dollar gain if target is hit."),
+            "Prob. Profit (%)": st.column_config.NumberColumn("Prob. Profit (%)", format="%.1f%%"),
+        }
+    )
+    st.dataframe(f_df, use_container_width=True, hide_index=True, column_config=f_cfg)
+    _render_derivatives_paper_book("Futures", section_title_fn)
+
+
+# =============================================================================
+# UNIFIED TAB 1 ENTRYPOINT
+# =============================================================================
+def render_investment_planner_tab(
+    get_forecaster_fn: Callable[[], TimesFM2p5Forecaster],
+    section_title_fn: Callable[[str, str], None],
+    info_icon_fn: Callable[[str, bool], str],
+    column_help_fn: Callable[[list[str]], dict[str, st.column_config.Column]],
+) -> None:
+    st.subheader(
+        "Personal Investment & Trade Planner (3 Tailored Plans · Managed 100% Inside the App)",
+        help="Choose Stocks & ETFs, Defined-Risk Options, or Margin-Safe Futures. Enter your budget, risk comfort, and timeline — TimesFM 2.5 scans live markets on your GPU and generates 3 complete plans you can adopt, track, log, and share in 1 click.",
+    )
+
+    planner_mode = st.radio(
+        "Choose Asset Class to Plan",
+        ["Stocks & ETFs (3 Plans)", "Options (3 Defined-Risk Plans)", "Futures (3 Margin-Safe Plans)"],
+        horizontal=True,
+        key="planner_asset_class_mode",
+        help="Switch between long-term/swing Stock & ETF portfolios, OptionsANIMAL-aligned defined-risk Options spreads, and CME Micro/E-mini Futures (with automatic ETF Proxy protection for smaller budgets).",
+    )
+    st.divider()
+
+    if planner_mode == "Stocks & ETFs (3 Plans)":
+        _render_stocks_planner(get_forecaster_fn, section_title_fn, info_icon_fn, column_help_fn)
+    elif planner_mode == "Options (3 Defined-Risk Plans)":
+        _render_options_planner(get_forecaster_fn, section_title_fn, info_icon_fn, column_help_fn)
+    else:
+        _render_futures_planner(get_forecaster_fn, section_title_fn, info_icon_fn, column_help_fn)
