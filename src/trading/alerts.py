@@ -116,6 +116,38 @@ def fmt_signed_usd(value: float, decimals: int = 2) -> str:
     return f"{sign}${abs(value):,.{decimals}f}"
 
 
+def format_origin_story(
+    start_date: str,
+    initial_capital: float,
+    current_value: float,
+    day_number: int,
+    duration_days: int,
+    today_pnl_dollars: float | None = None,
+    today_pnl_pct: float | None = None,
+    benchmark_ticker: str = "SPY",
+    alpha_vs_benchmark_pct: float | None = None,
+    label: str = "The Story So Far",
+) -> str:
+    """One plain-English sentence summarizing where we started and where we stand right now."""
+    diff = current_value - initial_capital
+    ret_pct = (diff / initial_capital * 100.0) if initial_capital > 0 else 0.0
+    tot_word = "up" if diff >= 0 else "down"
+    bits = [f"**{tot_word} {fmt_signed_usd(diff, 0)} ({ret_pct:+.2f}%)** overall"]
+    if today_pnl_dollars is not None and today_pnl_pct is not None:
+        t_word = "up" if today_pnl_dollars >= 0 else "down"
+        bits.append(f"**{t_word} {fmt_signed_usd(today_pnl_dollars, 0)} ({today_pnl_pct:+.2f}%)** today")
+    if alpha_vs_benchmark_pct is not None:
+        if alpha_vs_benchmark_pct >= 0:
+            bits.append(f"**ahead of {benchmark_ticker} by +{alpha_vs_benchmark_pct:.2f}%**")
+        else:
+            bits.append(f"**behind {benchmark_ticker} by {alpha_vs_benchmark_pct:.2f}%**")
+    return (
+        f"📖 **{label} (Day {day_number} of {duration_days}):** "
+        f"Started on **{start_date}** with **${initial_capital:,.0f}** → "
+        f"now worth **${current_value:,.2f}** (" + " · ".join(bits) + ")."
+    )
+
+
 def format_discord_table(
     headers: list[str],
     rows: list[list[object]],

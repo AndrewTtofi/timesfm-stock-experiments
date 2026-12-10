@@ -14,6 +14,7 @@ from src.trading.alerts import (
     fmt_signed_usd,
     format_column_guide,
     format_discord_table,
+    format_origin_story,
     send_alert_message,
 )
 from src.trading.plain_english import explain_autopilot_proposal_layman
@@ -531,8 +532,20 @@ def send_daily_discord_briefing(
         max_width=92,
     )
 
+    story_line = format_origin_story(
+        start_date=ch_cfg.start_date,
+        initial_capital=ch_cfg.initial_capital,
+        current_value=ch.current_equity,
+        day_number=ch.day_number,
+        duration_days=ch_cfg.duration_days,
+        today_pnl_dollars=today_pnl_d,
+        today_pnl_pct=today_pnl_pct,
+        benchmark_ticker=ch_cfg.benchmark_ticker,
+        alpha_vs_benchmark_pct=ch.alpha_vs_benchmark_pct,
+    )
     sections: list[str] = [
         f"### 📊 {label} ({c.account_mode} · {c.mode})",
+        story_line,
         f"**🏆 Active Challenge: {ch_cfg.name}**",
         ch_tbl,
         ch_guide,
@@ -736,7 +749,26 @@ def _finalize_and_report_cycle(
         else:
             title = f"🤖 Autopilot Cycle Report ({res.mode})"
 
-        desc_parts = [f"### {title}", cyc_tbl]
+        origin_line = ""
+        try:
+            ch_live = compute_live_challenge_status()
+            origin_line = format_origin_story(
+                start_date=ch_live.config.start_date,
+                initial_capital=ch_live.config.initial_capital,
+                current_value=ch_live.current_equity,
+                day_number=ch_live.day_number,
+                duration_days=ch_live.config.duration_days,
+                benchmark_ticker=ch_live.config.benchmark_ticker,
+                alpha_vs_benchmark_pct=ch_live.alpha_vs_benchmark_pct,
+                label="Account Story",
+            )
+        except Exception:
+            origin_line = ""
+
+        desc_parts = [f"### {title}"]
+        if origin_line:
+            desc_parts.append(origin_line)
+        desc_parts.append(cyc_tbl)
         if act_tbl:
             desc_parts.append("**Positions & Events This Cycle:**\n" + act_tbl)
             if extra > 0:

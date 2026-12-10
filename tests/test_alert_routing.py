@@ -150,6 +150,36 @@ def test_parallel_challenges_discord_dispatch_uses_tables_and_daily_pnl(tmp_path
             assert len(ln) <= 92, f"Line wrapped (>92 chars): {ln!r}"
 
 
+def test_format_origin_story_handles_gains_and_losses():
+    gain_s = alerts.format_origin_story(
+        start_date="2026-12-09",
+        initial_capital=100_000.0,
+        current_value=105_000.0,
+        day_number=5,
+        duration_days=30,
+        today_pnl_dollars=450.0,
+        today_pnl_pct=0.43,
+        benchmark_ticker="SPY",
+        alpha_vs_benchmark_pct=1.25,
+    )
+    assert "Started on **2026-12-09** with **$100,000** → now worth **$105,000.00**" in gain_s
+    assert "up +$5,000 (+5.00%)" in gain_s
+    assert "up +$450 (+0.43%)** today" in gain_s
+    assert "ahead of SPY by +1.25%" in gain_s
+
+    loss_s = alerts.format_origin_story(
+        start_date="2026-12-09",
+        initial_capital=100_000.0,
+        current_value=85_000.0,
+        day_number=10,
+        duration_days=30,
+        alpha_vs_benchmark_pct=-12.5,
+    )
+    assert "now worth **$85,000.00**" in loss_s
+    assert "down -$15,000 (-15.00%)" in loss_s
+    assert "behind SPY by -12.50%" in loss_s
+
+
 def test_split_discord_content_preserves_code_fences():
     big_rows = "\n".join(f"ROW{i:03d}  AAPL  $3,000  $200.00  Goal +10.0%" for i in range(80))
     msg = f"### Big Report\n```\n{big_rows}\n```\nFooter note"

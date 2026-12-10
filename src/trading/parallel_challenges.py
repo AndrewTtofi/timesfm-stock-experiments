@@ -17,6 +17,7 @@ from src.trading.alerts import (
     fmt_signed_usd,
     format_column_guide,
     format_discord_table,
+    format_origin_story,
     send_alert_message,
 )
 from src.trading.broker_bridge import fetch_realtime_quote, get_alpaca_account_info
@@ -653,6 +654,20 @@ def dispatch_all_parallel_challenges_to_discord(
                 max_width=92,
             )
             ch_sections.append(f"**{mood} {ev.name} ({ev.days_remaining}d left)**")
+            ch_sections.append(
+                format_origin_story(
+                    start_date=ev.start_date,
+                    initial_capital=ev.initial_capital,
+                    current_value=ev.current_value,
+                    day_number=ev.day_number,
+                    duration_days=ev.duration_days,
+                    today_pnl_dollars=ev.day_pnl_dollars,
+                    today_pnl_pct=ev.day_pnl_pct,
+                    benchmark_ticker=ev.benchmark_ticker,
+                    alpha_vs_benchmark_pct=ev.alpha_vs_benchmark_pct,
+                    label="Scoreboard",
+                )
+            )
             ch_sections.append(score_tbl)
             if ev.holdings:
                 h_rows = []
@@ -732,11 +747,17 @@ def dispatch_all_parallel_challenges_to_discord(
             (f"vs {bm_ref.benchmark_ticker} Goal", "+% (Ahead) beating S&P 500, -% (Behind) trailing"),
         ]
     )
+    lb_stories = [
+        f"• **{ev.name.split('·')[-1].strip()}**: Started `{ev.start_date}` with **${ev.initial_capital:,.0f}** → now **${ev.current_value:,.2f}** (**{fmt_signed_usd(ev.pnl_dollars, 0)}** / **{ev.return_pct:+.2f}%**)"
+        for ev in ranked
+    ]
     lb_payload = {
         "username": "Sentinel AI · Leaderboard",
         "content": (
             f"### 🏆 Parallel Experiments Leaderboard — {label}\n"
-            f"Benchmark **{bm_ref.benchmark_ticker}**: `${bm_ref.benchmark_start_price:,.2f}` → "
+            f"📖 **Where Everyone Started vs. Right Now:**\n"
+            + "\n".join(lb_stories)
+            + f"\nBenchmark **{bm_ref.benchmark_ticker}**: `${bm_ref.benchmark_start_price:,.2f}` → "
             f"`${bm_ref.benchmark_live_price:,.2f}` (**`{bm_ref.benchmark_return_pct:+.2f}%`**)\n"
             f"{lb_tbl}\n{lb_guide}"
         ),

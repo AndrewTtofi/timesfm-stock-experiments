@@ -52,6 +52,7 @@ from app.experiments_ui import render_experiments_tab
 from app.planner_ui import render_investment_planner_tab
 from app.query_engine import answer_market_question
 from src.trading.autopilot_state import load_autopilot_config
+from src.trading.challenge import compute_live_challenge_status
 from src.trading.experiments_log import ExperimentsLog
 from src.trading.session_store import (
     delete_persisted_keys,
@@ -405,6 +406,26 @@ def us_market_status() -> tuple[str, str]:
     return (f"US Market Closed ({now_ny.strftime('%H:%M')} ET) · Crypto 24/7", "pill-amber")
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def _cached_origin_story_banner() -> dict[str, object] | None:
+    try:
+        ch = compute_live_challenge_status()
+        return {
+            "name": ch.config.name,
+            "start_date": ch.config.start_date,
+            "day": ch.day_number,
+            "duration": ch.config.duration_days,
+            "initial": ch.config.initial_capital,
+            "current": ch.current_equity,
+            "pnl": ch.pnl_dollars,
+            "ret_pct": ch.return_pct,
+            "bm": ch.config.benchmark_ticker,
+            "alpha": ch.alpha_vs_benchmark_pct,
+        }
+    except Exception:
+        return None
+
+
 def render_header() -> bool:
     st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
     gpu_text = f"GPU: {torch.cuda.get_device_name(0)}" if torch.cuda.is_available() else "CPU Mode"
@@ -463,6 +484,31 @@ def render_header() -> bool:
             else "**DISARMED (Read-Only Safe Mode)** — go to **Autopilot** to arm or switch back to DEMO."
         )
         st.error(f"🔴 **LIVE REAL-MONEY ACCOUNT SELECTED** — Status: {arm_msg}")
+
+    story = _cached_origin_story_banner()
+    if story is not None:
+        pnl_v = float(story["pnl"])
+        ret_v = float(story["ret_pct"])
+        alpha_v = float(story["alpha"])
+        border_col = "#10B981" if pnl_v >= 0 else "#EF4444"
+        pnl_sign = "+" if pnl_v >= 0 else "-"
+        tot_word = "up" if pnl_v >= 0 else "down"
+        alpha_txt = (
+            f"ahead of {story['bm']} by +{alpha_v:.2f}%"
+            if alpha_v >= 0
+            else f"behind {story['bm']} by {alpha_v:.2f}%"
+        )
+        banner_html = (
+            f'<div style="background:#0F172A; border:1px solid #1E293B; border-left:4px solid {border_col}; '
+            f'border-radius:10px; padding:10px 14px; margin:6px 0 10px 0; color:#E2E8F0; font-size:0.93rem;">'
+            f'<b>📖 The Story So Far (Day {story["day"]} of {story["duration"]}):</b> '
+            f'Started on <b>{story["start_date"]}</b> with <b>${float(story["initial"]):,.0f}</b> &rarr; '
+            f'now worth <b>${float(story["current"]):,.2f}</b> '
+            f'(<span style="color:{border_col}; font-weight:700;">{tot_word} {pnl_sign}${abs(pnl_v):,.2f} ({ret_v:+.2f}%)</span> · '
+            f'<b>{alpha_txt}</b>).'
+            f'</div>'
+        )
+        st.markdown(banner_html, unsafe_allow_html=True)
 
     bar1, bar2 = st.columns([3.8, 1.2])
     with bar1:
