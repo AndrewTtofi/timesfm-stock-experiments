@@ -242,13 +242,19 @@ def render_autopilot_tab(
                     force_scan_even_if_paused=(cfg.mode == "PAUSED"),
                 )
             st.session_state["ap_last_cycle"] = res
-            st.success(
+            banner_msg = res.summary or (
                 f"Cycle finished ({res.mode} · Shield {res.combined_risk_multiplier:.2f}×): "
-                f"{res.trailing_stops_updated} trailing stops updated, "
-                f"{res.stock_exits_triggered + res.deriv_exits_triggered} auto-exits, "
-                f"{res.proposals_queued} proposals queued, {res.auto_trades_executed} auto-trades executed, "
-                f"{res.news_blocks} news blocks."
+                f"{res.trailing_stops_updated} trailing stops, {res.stock_exits_triggered + res.deriv_exits_triggered} exits, "
+                f"{res.proposals_queued} queued, {res.auto_trades_executed} auto-executed, {res.news_blocks} news blocks."
             )
+            if res.circuit_breaker_tripped:
+                st.error(banner_msg)
+            elif res.execution_errors:
+                st.warning(banner_msg)
+            else:
+                st.success(banner_msg)
+            if res.actions_taken:
+                st.markdown("\n".join(f"- {a}" for a in res.actions_taken[:10]))
 
     with m3:
         st.write("")

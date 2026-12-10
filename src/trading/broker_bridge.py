@@ -184,6 +184,75 @@ def get_alpaca_account_info(
     }
 
 
+def get_alpaca_market_clock(
+    account_mode: str = "DEMO",
+    keys_path: str | Path = DEFAULT_BROKER_KEYS_PATH,
+) -> dict[str, Any]:
+    """Fetch official US equity market open/closed status from Alpaca /v2/clock."""
+    base_url, headers = _alpaca_endpoint_and_headers(account_mode, keys_path)
+    r = requests.get(f"{base_url}/clock", headers=headers, timeout=8)
+    if not r.ok:
+        raise RuntimeError(f"Alpaca {account_mode} clock check failed ({r.status_code}): {r.text[:200]}")
+    data = r.json()
+    return {
+        "is_open": bool(data.get("is_open", False)),
+        "next_open": str(data.get("next_open") or ""),
+        "next_close": str(data.get("next_close") or ""),
+        "timestamp": str(data.get("timestamp") or ""),
+    }
+
+
+def get_alpaca_open_orders(
+    account_mode: str = "DEMO",
+    keys_path: str | Path = DEFAULT_BROKER_KEYS_PATH,
+) -> list[dict[str, Any]]:
+    """Fetch all currently open/pending Alpaca orders (including accepted off-hours orders)."""
+    base_url, headers = _alpaca_endpoint_and_headers(account_mode, keys_path)
+    r = requests.get(
+        f"{base_url}/orders",
+        headers=headers,
+        params={"status": "open", "limit": 500},
+        timeout=8,
+    )
+    if not r.ok:
+        raise RuntimeError(f"Alpaca {account_mode} open orders check failed ({r.status_code}): {r.text[:200]}")
+    data = r.json()
+    return data if isinstance(data, list) else []
+
+
+def extract_pending_order_symbols(open_orders: list[dict[str, Any]]) -> tuple[set[str], set[str]]:
+    """Return (pending_buy_symbols, pending_market_sell_symbols) from Alpaca open orders.
+
+    Protective bracket exit legs (limit/stop/stop_limit sells attached to filled positions) are
+    intentionally excluded from pending_market_sell_symbols so legitimate SELL/TRIM signals can
+    still cancel child legs and exit cleanly.
+    """
+    pending_buys: set[str] = set()
+    pending_market_sells: set[str] = set()
+    for o in open_orders:
+        sym = str(o.get("symbol") or "").strip().upper()
+        if not sym:
+            continue
+        side = str(o.get("side") or "").strip().lower()
+        otype = str(o.get("type") or "").strip().lower()
+        if side == "buy":
+            pending_buys.add(sym)
+        elif side == "sell" and otype == "market":
+            pending_market_sells.add(sym)
+    return pending_buys, pending_market_sells
+
+
+def cancel_alpaca_order(
+    order_id: str,
+    account_mode: str = "DEMO",
+    keys_path: str | Path = DEFAULT_BROKER_KEYS_PATH,
+) -> bool:
+    """Cancel a single open Alpaca order by ID."""
+    base_url, headers = _alpaca_endpoint_and_headers(account_mode, keys_path)
+    r = requests.delete(f"{base_url}/orders/{order_id}", headers=headers, timeout=8)
+    return bool(r.ok)
+
+
 def submit_alpaca_order(
     ticker: str,
     side: str,

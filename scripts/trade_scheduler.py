@@ -98,9 +98,11 @@ def main() -> None:
             # 3. Core Autopilot Monitoring, Shield & Signal Cycle
             res = run_autopilot_cycle(forecaster=forecaster, cfg=cfg, store=store)
             print(
-                f"[autopilot-daemon] {res.timestamp} | mode={res.mode} | shield={res.combined_risk_multiplier:.2f}x | "
+                f"[autopilot-daemon] {res.timestamp} | mode={res.mode} | market={'OPEN' if res.market_open else 'CLOSED'} | "
+                f"shield={res.combined_risk_multiplier:.2f}x | "
                 f"trails={res.trailing_stops_updated} exits={res.stock_exits_triggered + res.deriv_exits_triggered} "
-                f"queued={res.proposals_queued} auto={res.auto_trades_executed} graded={res.predictions_graded}",
+                f"queued={res.proposals_queued}({res.new_proposals}new) auto={res.auto_trades_executed} "
+                f"skipped={res.skipped_pending_orders} errs={res.execution_errors} graded={res.predictions_graded}",
                 flush=True,
             )
         except Exception as exc:

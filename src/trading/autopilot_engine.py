@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -18,8 +19,11 @@ from src.trading.autopilot_state import (
 )
 from src.trading.broker_bridge import (
     emergency_cancel_and_flatten_alpaca,
+    extract_pending_order_symbols,
     fetch_realtime_quote,
     get_alpaca_account_info,
+    get_alpaca_market_clock,
+    get_alpaca_open_orders,
     load_broker_keys,
     submit_alpaca_order,
 )
@@ -57,7 +61,40 @@ class AutopilotCycleResult:
     new_proposals: int = 0  # queued proposals that were not already PENDING (drives Discord alerts)
     auto_trades_executed: int = 0
     news_blocks: int = 0
+    market_open: bool = True
+    skipped_pending_orders: int = 0
+    execution_errors: int = 0
+    circuit_breaker_tripped: bool = False
+    summary: str = ""
     actions_taken: list[str] = field(default_factory=list)
+
+
+_NY_TZ = ZoneInfo("America/New_York")
+
+
+def _is_us_equity_market_open_fallback(now_utc: datetime | None = None) -> bool:
+    """Fallback regular US stock market hours check (Mon–Fri, 09:30–16:00 ET)."""
+    now = now_utc or datetime.now(timezone.utc)
+    ny = now.astimezone(_NY_TZ)
+    if ny.weekday() >= 5:
+        return False
+    mins = ny.hour * 60 + ny.minute
+    return (9 * 60 + 30) <= mins < (16 * 60)
+
+
+def _check_market_open_for_execution(cfg: AutopilotConfig) -> tuple[bool, str]:
+    """Check whether regular US equity trading is currently open (prefers Alpaca /v2/clock)."""
+    if cfg.account_mode.upper() == "LIVE" or cfg.use_alpaca_paper:
+        try:
+            clk = get_alpaca_market_clock(cfg.account_mode.upper())
+            if clk["is_open"]:
+                return True, "Alpaca market clock: OPEN"
+            nxt = clk.get("next_open") or "next session"
+            return False, f"Alpaca market clock: CLOSED (next open: {nxt})"
+        except Exception:
+            pass
+    is_open = _is_us_equity_market_open_fallback()
+    return is_open, "US regular hours (ET): OPEN" if is_open else "US regular hours (ET): CLOSED"
 
 
 def _update_stock_trailing_stop(broker: LocalPaperBroker, ticker: str, new_stop: float) -> None:
@@ -510,6 +547,95 @@ def send_daily_discord_briefing(
     return send_alert_message(plain, discord_payload=payload, channel="daily_briefings")
 
 
+def _finalize_and_report_cycle(
+    res: AutopilotCycleResult,
+    cfg: AutopilotConfig,
+    store: AutopilotStore,
+    note: str = "",
+) -> AutopilotCycleResult:
+    """Build a uniform summary, log the CYCLE event, and dispatch Discord alerts for any alert-worthy outcome."""
+    mkt_tag = "Market OPEN" if res.market_open else "Market CLOSED"
+    total_exits = res.stock_exits_triggered + res.deriv_exits_triggered
+    parts = [
+        f"{res.trailing_stops_updated} trailing stops",
+        f"{total_exits} exits",
+        f"{res.proposals_queued} queued ({res.new_proposals} new)",
+        f"{res.auto_trades_executed} auto-executed",
+    ]
+    if res.skipped_pending_orders:
+        parts.append(f"{res.skipped_pending_orders} pending skipped")
+    parts.append(f"{res.news_blocks} news blocks")
+    if res.predictions_graded:
+        parts.append(f"{res.predictions_graded} graded")
+    if res.execution_errors:
+        parts.append(f"{res.execution_errors} errors")
+
+    header = f"Cycle done ({res.mode} · {mkt_tag} · Shield {res.combined_risk_multiplier:.2f}x)"
+    summary_line = f"{header}: {', '.join(parts)}."
+    if note:
+        summary_line = f"{summary_line} {note}"
+
+    res.summary = summary_line
+    log_sev = "CRITICAL" if res.circuit_breaker_tripped else ("WARNING" if res.execution_errors else "INFO")
+    store.log_event("CYCLE", summary_line, severity=log_sev)
+
+    should_alert = bool(
+        res.circuit_breaker_tripped
+        or res.execution_errors
+        or res.auto_trades_executed
+        or total_exits
+        or res.new_proposals
+    )
+    if cfg.send_discord_alerts and should_alert:
+        shown = res.actions_taken[:8]
+        extra = len(res.actions_taken) - len(shown)
+        bullets = "\n".join(f"• {a}" for a in shown)
+        if extra > 0:
+            bullets += f"\n• …and {extra} more (see Dashboard → Autopilot Log)"
+        description = f"{summary_line}\n\n{bullets}" if bullets else summary_line
+
+        if res.circuit_breaker_tripped:
+            title = f"🚨 Autopilot Circuit-Breaker Tripped ({res.mode})"
+            color = 0xEF4444
+        elif res.execution_errors and not res.auto_trades_executed:
+            title = f"⚠️ Autopilot Execution Error ({res.mode})"
+            color = 0xEF4444
+        elif res.execution_errors or total_exits:
+            title = f"🤖 Autopilot Cycle Report ({res.mode})"
+            color = 0xF59E0B
+        else:
+            title = f"🤖 Autopilot Cycle Report ({res.mode})"
+            color = 0x10B981
+
+        payload = {
+            "username": "Sentinel AI · Autopilot",
+            "embeds": [
+                {
+                    "title": title,
+                    "description": description,
+                    "color": color,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                }
+            ],
+        }
+        try:
+            send_alert_message(
+                f"🤖 **Autopilot Update:** {summary_line}",
+                channel="autopilot",
+                discord_payload=payload,
+            )
+            if res.circuit_breaker_tripped:
+                send_alert_message(
+                    f"🚨 **AUTOPILOT CIRCUIT-BREAKER:** {summary_line}",
+                    channel="market_alerts",
+                    discord_payload=payload,
+                )
+        except Exception:
+            pass
+
+    return res
+
+
 def run_autopilot_cycle(
     forecaster: TimesFM2p5Forecaster,
     cfg: AutopilotConfig | None = None,
@@ -518,6 +644,7 @@ def run_autopilot_cycle(
     ledger: LivePredictionLedger | None = None,
     store: AutopilotStore | None = None,
     force_scan_even_if_paused: bool = False,
+    ignore_market_hours: bool = False,
 ) -> AutopilotCycleResult:
     """Execute one complete autonomous monitoring, risk-shield, trailing-stop, and signal cycle."""
     c = cfg or load_autopilot_config()
@@ -533,6 +660,12 @@ def run_autopilot_cycle(
     drift_rep = evaluate_model_drift_guard(led) if c.enable_drift_guard else DriftGuardReport("DISABLED", 0, None, None, 1.0, "Drift guard disabled.")
     combined_mult = round(min(vix_rep.size_multiplier, macro_rep.size_multiplier, drift_rep.size_multiplier), 2)
 
+    # 1b. Evaluate US equity market open/closed status early so every exit path reports it accurately
+    market_is_open = True
+    market_status_txt = "Market hours check bypassed"
+    if not ignore_market_hours:
+        market_is_open, market_status_txt = _check_market_open_for_execution(c)
+
     res = AutopilotCycleResult(
         timestamp=now_str,
         mode=c.mode,
@@ -541,6 +674,7 @@ def run_autopilot_cycle(
         macro_report=macro_rep,
         drift_report=drift_rep,
         combined_risk_multiplier=combined_mult,
+        market_open=market_is_open,
     )
 
     # 2. Always auto-grade matured predictions in the Prediction Ledger
@@ -592,7 +726,7 @@ def run_autopilot_cycle(
 
     # 4. Monitor open Options & Futures Paper positions (50% profit, 45% stop, 21 DTE, bracket stops)
     d_exits, d_notes = _manage_open_derivatives_positions(c, dj, st_db, price_cache)
-    res.deriv_exits_triggered = d_exits
+    res.deriv_exits_triggered += d_exits
     res.actions_taken.extend(d_notes)
 
     # 5. Check Daily Loss & Max Drawdown Circuit-Breakers
@@ -603,11 +737,12 @@ def run_autopilot_cycle(
         c.mode = "PAUSED"
         save_autopilot_config(c)
         res.kill_switch_active = True
+        res.circuit_breaker_tripped = True
         res.mode = "PAUSED"
         msg = f"CIRCUIT-BREAKER TRIPPED: {c.kill_switch_reason} — new entries frozen!"
         res.actions_taken.append(msg)
         st_db.log_event("CIRCUIT_BREAKER", msg, severity="CRITICAL")
-        return res
+        return _finalize_and_report_cycle(res, c, st_db, note=msg)
 
     if snap.drawdown_pct <= -abs(c.max_drawdown_limit_pct):
         c.kill_switch_active = True
@@ -615,21 +750,39 @@ def run_autopilot_cycle(
         c.mode = "PAUSED"
         save_autopilot_config(c)
         res.kill_switch_active = True
+        res.circuit_breaker_tripped = True
         res.mode = "PAUSED"
         msg = f"CIRCUIT-BREAKER TRIPPED: {c.kill_switch_reason} — new entries frozen!"
         res.actions_taken.append(msg)
         st_db.log_event("CIRCUIT_BREAKER", msg, severity="CRITICAL")
-        return res
+        return _finalize_and_report_cycle(res, c, st_db, note=msg)
 
     if c.kill_switch_active or (c.mode == "PAUSED" and not force_scan_even_if_paused):
-        st_db.log_event("CYCLE", f"Cycle completed in {c.mode} mode (monitoring only; no new entries).", severity="INFO")
-        return res
+        reason_note = (
+            f"Kill-switch active ({c.kill_switch_reason}) — monitoring only."
+            if c.kill_switch_active
+            else "Monitoring only (PAUSED); no new entries."
+        )
+        return _finalize_and_report_cycle(res, c, st_db, note=reason_note)
+
+    # 5b. Market-Hours Guard: never auto-execute market orders while the US equity market is closed!
+    # (Prevents queuing stale off-hours orders and prevents repeated duplicate orders before the 9:30 AM ET open.)
+    if c.mode == "FULL_AUTO_PAPER" and not market_is_open:
+        return _finalize_and_report_cycle(
+            res,
+            c,
+            st_db,
+            note=f"{market_status_txt} — skipping auto-execution until market open.",
+        )
 
     # 6. Run GPU TimesFM Signal Scan with Shield-Adjusted Risk Guardrails
     # Use real Alpaca Paper/Live equity & open positions when connected, else Local SQLite Paper
     scan_equity = snap.total_equity
     scan_positions = snap.positions
     scan_daily_pnl = snap.daily_pnl_pct
+    pending_buy_syms: set[str] = set()
+    pending_sell_syms: set[str] = set()
+    alpaca_open_orders_ok = True
     if c.account_mode.upper() == "LIVE" or c.use_alpaca_paper:
         try:
             a_info = get_alpaca_account_info(c.account_mode.upper())
@@ -647,6 +800,16 @@ def run_autopilot_cycle(
                 }
         except Exception:
             pass
+        try:
+            open_orders = get_alpaca_open_orders(c.account_mode.upper())
+            pending_buy_syms, pending_sell_syms = extract_pending_order_symbols(open_orders)
+        except Exception as exc:
+            # Fail closed on auto-execution if we cannot verify pending broker orders
+            alpaca_open_orders_ok = False
+            res.execution_errors += 1
+            err_msg = f"Could not read Alpaca open orders ({exc}); skipping auto-execution this cycle to prevent duplicate orders."
+            res.actions_taken.append(err_msg)
+            st_db.log_event("ERROR", err_msg, severity="WARNING")
 
     eff_max_pos = max(4.0, round(c.max_position_pct * combined_mult, 1))
     eff_target_vol = max(5.0, round(c.target_annual_vol_pct * combined_mult, 1))
@@ -704,6 +867,26 @@ def run_autopilot_cycle(
             and not c.kill_switch_active
         )
         if allow_auto_exec:
+            sym_u = sig.ticker.strip().upper()
+            if c.use_alpaca_paper and not alpaca_open_orders_ok:
+                res.skipped_pending_orders += 1
+                continue
+            if c.use_alpaca_paper and side_word == "BUY" and sym_u in pending_buy_syms:
+                res.skipped_pending_orders += 1
+                st_db.log_event(
+                    "PENDING_ORDER_SKIP",
+                    f"Skipped auto BUY {sym_u}: an open BUY order is already pending on Alpaca.",
+                    severity="INFO",
+                )
+                continue
+            if c.use_alpaca_paper and side_word == "SELL" and sym_u in pending_sell_syms:
+                res.skipped_pending_orders += 1
+                st_db.log_event(
+                    "PENDING_ORDER_SKIP",
+                    f"Skipped auto SELL {sym_u}: an open market SELL order is already pending on Alpaca.",
+                    severity="INFO",
+                )
+                continue
             # Anti-churn filter: skip tiny <1.5% / <$250 nibbles on stocks we already own
             min_rebal_dollars = max(250.0, scan_equity * 0.015)
             if sig.action in ("ADD", "TRIM") and trade_dollars < min_rebal_dollars:
@@ -721,6 +904,10 @@ def run_autopilot_cycle(
                         take_profit=sig.take_profit_price if side_word == "BUY" else None,
                     )
                     st_db.record_broker_execution("DEMO", sig.ticker, side_word, trade_dollars, str(ord_res.get("id") or ""))
+                    if side_word == "BUY":
+                        pending_buy_syms.add(sym_u)
+                    else:
+                        pending_sell_syms.add(sym_u)
                 else:
                     bk.execute_order(
                         ticker=sig.ticker,
@@ -753,7 +940,10 @@ def run_autopilot_cycle(
                 res.actions_taken.append(msg)
                 st_db.log_event("AUTO_EXECUTION", msg, severity="SUCCESS")
             except Exception as exc:
-                st_db.log_event("ERROR", f"Auto-exec failed for {sig.ticker}: {exc}", severity="ERROR")
+                res.execution_errors += 1
+                err_msg = f"AUTO-EXEC ERROR {side_word} {sig.ticker}: {exc}"
+                res.actions_taken.append(err_msg)
+                st_db.log_event("ERROR", err_msg, severity="ERROR")
         else:
             # A re-scan refreshes an already-pending proposal; only a genuinely new one is alert-worthy.
             is_new_proposal = not st_db.has_pending_proposal(sig.ticker, sig.action)
@@ -777,31 +967,4 @@ def run_autopilot_cycle(
                     f"(Score {sig.confluence_score:.0f}/100) — awaiting your approval"
                 )
 
-    summary_line = (
-        f"Cycle done ({c.mode} · Shield {combined_mult:.2f}x): "
-        f"{res.trailing_stops_updated} trailing stops, {res.stock_exits_triggered + res.deriv_exits_triggered} exits, "
-        f"{res.proposals_queued} queued ({res.new_proposals} new), {res.auto_trades_executed} auto-executed, {res.news_blocks} news blocks."
-    )
-    st_db.log_event("CYCLE", summary_line, severity="INFO")
-
-    if c.send_discord_alerts and (res.auto_trades_executed or res.stock_exits_triggered or res.deriv_exits_triggered or res.new_proposals):
-        try:
-            send_alert_message(
-                f"🤖 **Autopilot Update:** {summary_line}",
-                channel="autopilot",
-                discord_payload={
-                    "username": "Sentinel AI · Autopilot",
-                    "embeds": [
-                        {
-                            "title": f"🤖 Autopilot Cycle Report ({c.mode})",
-                            "description": summary_line + ("\n\n" + "\n".join(f"• {a}" for a in res.actions_taken[:8]) if res.actions_taken else ""),
-                            "color": 0x10B981,
-                            "timestamp": datetime.now(timezone.utc).isoformat(),
-                        }
-                    ],
-                },
-            )
-        except Exception:
-            pass
-
-    return res
+    return _finalize_and_report_cycle(res, c, st_db)
