@@ -9,7 +9,13 @@ import pandas as pd
 from app.analytics import asset_category, asset_description, asset_links, asset_name
 from src.evaluation.prediction_ledger import LivePredictionLedger
 from src.models.timesfm_2p5 import TimesFM2p5Forecaster
-from src.trading.alerts import send_alert_message
+from src.trading.alerts import (
+    _trim_embed_text,
+    fmt_signed_usd,
+    format_column_guide,
+    format_discord_table,
+    send_alert_message,
+)
 from src.trading.plain_english import explain_autopilot_proposal_layman
 from src.trading.autopilot_state import (
     AutopilotConfig,
@@ -60,6 +66,8 @@ class AutopilotCycleResult:
     proposals_queued: int = 0
     new_proposals: int = 0  # queued proposals that were not already PENDING (drives Discord alerts)
     auto_trades_executed: int = 0
+    positions_opened: int = 0
+    positions_closed: int = 0
     news_blocks: int = 0
     market_open: bool = True
     skipped_pending_orders: int = 0
@@ -67,6 +75,7 @@ class AutopilotCycleResult:
     circuit_breaker_tripped: bool = False
     summary: str = ""
     actions_taken: list[str] = field(default_factory=list)
+    action_rows: list[list[str]] = field(default_factory=list)
 
 
 _NY_TZ = ZoneInfo("America/New_York")
@@ -290,26 +299,44 @@ def approve_proposal(
             tag_lbl = "🔴 LIVE REAL MONEY" if acct_mode == "LIVE" else ("🔵 ALPACA PAPER" if c.use_alpaca_paper else "🔵 LOCAL PAPER")
             stop_txt = f"${float(prop['stop_loss']):,.2f}" if prop.get("stop_loss") else "None"
             tp_txt = f"${float(prop['take_profit']):,.2f}" if prop.get("take_profit") else "None"
+            state_map = {
+                "BUY": ("🟢 POSITION OPENED", "OPENED", "Brand-new position opened"),
+                "ADD": ("🔵 POSITION ADDED", "ADDED", "Added more to existing position"),
+                "TRIM": ("🟠 POSITION TRIMMED", "TRIMMED", "Partially closed position"),
+                "SELL": ("🏁 POSITION CLOSED", "CLOSED", "Fully exited position to cash"),
+            }
+            title_tag, state_lbl, state_plain = state_map.get(action, ("✅ ORDER FILLED", side, f"Order executed ({side})"))
+            fill_tbl = format_discord_table(
+                ["Metric", "Value", "Plain English"],
+                [
+                    ["Position Status", state_lbl, state_plain],
+                    ["Money Traded", f"${notional:,.0f}", f"~{exp['shares']:.3f} shares @ ${live_p:,.2f}"],
+                    ["Profit Goal", tp_txt, f"Could gain +${float(exp['gain_dollars']):,.0f} (+{float(exp['gain_pct']):.1f}%)"],
+                    ["Safety Stop", stop_txt, f"Max risk -${float(exp['loss_dollars']):,.0f} (-{float(exp['loss_pct']):.1f}%)"],
+                    ["Ride & News", str(exp["bumpiness"])[:18], str(exp["news_plain"])[:38]],
+                ],
+                alignments=["l", "r", "l"],
+                max_col_width=40,
+                max_width=92,
+            )
+            guide = format_column_guide(
+                [
+                    ("Position Status", "OPENED (new), ADDED (more), TRIMMED (partial sell), CLOSED (full exit)"),
+                    ("Profit Goal", "target price & % upside"),
+                    ("Safety Stop", "auto-sell price to cap loss"),
+                ]
+            )
             send_alert_message(
                 msg,
                 channel="autopilot",
                 discord_payload={
                     "username": "Sentinel AI · Execution",
-                    "embeds": [
-                        {
-                            "title": f"✅ Order Filled [{tag_lbl}]: {side} {sym} (${notional:,.0f})",
-                            "description": (
-                                f"**What is {sym}?** {exp['what_it_is']}\n\n"
-                                f"• **Money Going In:** `${notional:,.0f}` (~`{exp['shares']:.3f}` shares @ `${live_p:,.2f}`)\n"
-                                f"• **Could Gain (Goal {tp_txt}):** `+$ {float(exp['gain_dollars']):,.0f}` (`+{float(exp['gain_pct']):.1f}%`)\n"
-                                f"• **Could Lose (Safety Brake {stop_txt}):** `-${float(exp['loss_dollars']):,.0f}` (`-{float(exp['loss_pct']):.1f}%`)\n"
-                                f"• **Ride & News:** {exp['bumpiness']} · {exp['news_plain']}\n"
-                                f"[Yahoo Finance]({links['yahoo']}) · [TradingView]({links['tradingview']})"
-                            ),
-                            "color": 0xEF4444 if acct_mode == "LIVE" else 0x10B981,
-                            "timestamp": datetime.now(timezone.utc).isoformat(),
-                        }
-                    ],
+                    "content": (
+                        f"### {title_tag} [{tag_lbl}]: {sym} (${notional:,.0f})\n"
+                        f"**What is {sym}?** {exp['what_it_is']}\n"
+                        f"{fill_tbl}\n{guide}\n"
+                        f"🔗 [Yahoo Finance](<{links['yahoo']}>) · [TradingView](<{links['tradingview']}>)"
+                    ),
                 },
             )
         except Exception:
@@ -390,19 +417,23 @@ def trigger_master_kill_switch(
     st_db.log_event("KILL_SWITCH", summary, severity="CRITICAL")
     if cfg.send_discord_alerts:
         try:
+            ks_rows = [[f"#{i + 1}", a] for i, a in enumerate(actions[:12])]
+            ks_tbl = format_discord_table(
+                ["Step", "Emergency Action Taken"],
+                ks_rows,
+                alignments=["r", "l"],
+                max_col_width=82,
+                max_width=92,
+            )
+            ks_guide = format_column_guide(
+                [("Step", "order actions ran"), ("Emergency Action Taken", "what was paused, cancelled, or closed")]
+            )
             send_alert_message(
                 f"🚨 **MASTER KILL-SWITCH TRIGGERED**\n{summary}",
                 channel="market_alerts",
                 discord_payload={
                     "username": "Sentinel AI · Guard",
-                    "embeds": [
-                        {
-                            "title": "🚨 Master Kill-Switch Activated",
-                            "description": "\n".join(f"• {a}" for a in actions),
-                            "color": 0xEF4444,
-                            "timestamp": datetime.now(timezone.utc).isoformat(),
-                        }
-                    ],
+                    "content": f"### 🚨 Master Kill-Switch Activated\n{ks_tbl}\n{ks_guide}",
                 },
             )
         except Exception:
@@ -455,93 +486,124 @@ def send_daily_discord_briefing(
 
     ch = compute_live_challenge_status()
     ch_cfg = ch.config
-    fields: list[dict[str, object]] = [
-        {
-            "name": f"🏆 Active Challenge: {ch_cfg.name}",
-            "value": (
-                f"**Timeline:** Day `{ch.day_number}` of `{ch_cfg.duration_days}` (`{ch.days_remaining}d left` · `{ch_cfg.start_date}` → `{ch_cfg.end_date}`)\n"
-                f"**Initial Capital:** `${ch_cfg.initial_capital:,.2f}` → **Current Value:** `${ch.current_equity:,.2f}` (`{ch.pnl_dollars:+,.2f}` / `{ch.return_pct:+.2f}%`)\n"
-                f"**Currently Invested:** `${ch.invested_value:,.2f}` · **Safe Cash:** `${ch.current_cash:,.2f}`\n"
-                f"**vs. {ch_cfg.benchmark_ticker} Benchmark:** `${ch_cfg.benchmark_start_price:,.2f}` → `${ch.benchmark_live_price:,.2f}` (`{ch.benchmark_return_pct:+.2f}%`) · **Alpha:** `{ch.alpha_vs_benchmark_pct:+.2f}%`\n"
-                f"**Verdict:** {ch.verdict_plain}"
-            ),
-            "inline": False,
-        },
-        {
-            "name": "🛡️ Today's Plain-English Safety Checks",
-            "value": (
-                f"**Market Mood:** `{vix.regime}` — {vix.summary}\n"
-                f"**Big News / Fed Days:** `{macro.status}` — {macro.summary}\n"
-                f"**AI Report Card:** `{drift.status}` — {drift.summary}\n"
-                f"**S&P 500 Benchmark (`SPY`):** `${spy_live:,.2f}` ({spy_feed})"
-            ),
-            "inline": False,
-        }
-    ]
+    today_pnl_d = float(alp_info["day_pnl"]) if alp_info is not None else (snap.total_equity * (snap.daily_pnl_pct / 100.0))
+    today_pnl_pct = float(alp_info["day_pnl_pct"]) if alp_info is not None else float(snap.daily_pnl_pct)
+    today_word = "Up today" if today_pnl_d >= 0 else "Down today"
+    total_word = "Gain since start" if ch.pnl_dollars >= 0 else "Loss since start"
+    vs_goal_word = (
+        f"Beating {ch_cfg.benchmark_ticker} by +{ch.alpha_vs_benchmark_pct:.2f}%"
+        if ch.alpha_vs_benchmark_pct >= 0
+        else f"Behind {ch_cfg.benchmark_ticker} by {ch.alpha_vs_benchmark_pct:.2f}%"
+    )
 
-    if alp_info is not None:
-        pos_lines = []
-        for p in alp_info.get("positions", [])[:8]:
-            sym_p = str(p.get("symbol", ""))
-            mv = float(p.get("market_value") or 0.0)
-            upl = float(p.get("unrealized_pl") or 0.0)
-            upl_pct = float(p.get("unrealized_plpc") or 0.0) * 100.0
-            pos_lines.append(f"`{sym_p}`: `${mv:,.0f}` (`{upl:+,.2f}` / `{upl_pct:+.1f}%`)")
-        pos_summary = " · ".join(pos_lines) if pos_lines else "No open positions yet (100% cash)"
-        fields.append(
-            {
-                "name": f"💼 Alpaca {alp_info['account_mode']} Account (`{alp_info['account_number']}`)",
-                "value": (
-                    f"**Total Value:** `${alp_info['equity']:,.2f}` · **Cash:** `${alp_info['cash']:,.2f}` · "
-                    f"**Today's Move:** `${alp_info['day_pnl']:+,.2f}` (`{alp_info['day_pnl_pct']:+.2f}%`)\n"
-                    f"**Holdings ({alp_info['positions_count']}):** {pos_summary}"
-                ),
-                "inline": False,
-            }
-        )
-    else:
-        fields.append(
-            {
-                "name": "💼 Local Stock/ETF Paper Portfolio",
-                "value": (
-                    f"**Equity:** `${snap.total_equity:,.2f}` · **Cash:** `${snap.cash:,.2f}` · "
-                    f"**Return:** `{snap.total_return_pct:+.2f}%` · **Drawdown:** `{snap.drawdown_pct:.2f}%`"
-                ),
-                "inline": False,
-            }
-        )
-
-    fields.extend(
+    ch_tbl = format_discord_table(
+        ["Metric", "Value", "Plain English"],
         [
-            {
-                "name": "📐 Options & Futures Paper Book",
-                "value": (
-                    f"**Open Positions:** `{len(deriv_open)}` · **Capital Reserved:** `${deriv_inv:,.2f}` · "
-                    f"**Est. Live P&L:** `${deriv_pnl:+,.2f}`"
-                ),
-                "inline": False,
-            },
-            {
-                "name": "🎯 Live AI Prediction Report Card",
-                "value": f"**Total Logged:** `{sc['total']}` · **Graded:** `{sc['graded']}` · **Direction Hit Rate:** `{hit_txt}`",
-                "inline": False,
-            },
+            ["Started With", f"${ch_cfg.initial_capital:,.2f}", f"Start {ch_cfg.start_date} (Day {ch.day_number}/{ch_cfg.duration_days} · {ch.days_remaining}d left)"],
+            ["Worth Now", f"${ch.current_equity:,.2f}", f"Invested ${ch.invested_value:,.0f} · Safe Cash ${ch.current_cash:,.0f}"],
+            ["Today ($ / %)", f"{fmt_signed_usd(today_pnl_d)} ({today_pnl_pct:+.2f}%)", today_word],
+            ["Total ($ / %)", f"{fmt_signed_usd(ch.pnl_dollars)} ({ch.return_pct:+.2f}%)", total_word],
+            [f"Goal vs {ch_cfg.benchmark_ticker}", f"{ch.alpha_vs_benchmark_pct:+.2f}%", vs_goal_word],
+            [f"{ch_cfg.benchmark_ticker} Benchmark", f"{ch.benchmark_return_pct:+.2f}%", f"${ch_cfg.benchmark_start_price:,.2f} -> ${ch.benchmark_live_price:,.2f}"],
+        ],
+        alignments=["l", "r", "l"],
+        max_col_width=44,
+        max_width=92,
+    )
+    ch_guide = format_column_guide(
+        [
+            ("Today ($ / %)", "how much we gained or lost today"),
+            ("Total ($ / %)", "total profit or loss since day 1"),
+            (f"Goal vs {ch_cfg.benchmark_ticker}", "+% means beating S&P 500 goal, -% means behind"),
         ]
     )
 
-    eq_color = 0xEF4444 if c.kill_switch_active else (
-        0x10B981 if ((alp_info["day_pnl"] >= 0) if alp_info else (snap.total_return_pct >= 0)) else 0xF59E0B
+    shield_tbl = format_discord_table(
+        ["Safety Shield", "Status", "Size Cap", "Plain English"],
+        [
+            ["Market Mood (VIX)", vix.regime, f"{vix.size_multiplier:.2f}x", f"VIX {vix.vix_level:.1f}" if vix.vix_level is not None else "VIX unavailable"],
+            ["Fed / CPI News", macro.status, f"{macro.size_multiplier:.2f}x", macro.upcoming_events[0][:34] if macro.upcoming_events else "No major Fed/CPI event"],
+            ["AI Report Card", drift.status, f"{drift.size_multiplier:.2f}x", f"Direction hit rate: {hit_txt}"],
+            ["S&P 500 (SPY)", f"${spy_live:,.2f}", "Benchmark", spy_feed],
+        ],
+        alignments=["l", "l", "r", "l"],
+        max_col_width=36,
+        max_width=92,
     )
+
+    sections: list[str] = [
+        f"### 📊 {label} ({c.account_mode} · {c.mode})",
+        f"**🏆 Active Challenge: {ch_cfg.name}**",
+        ch_tbl,
+        ch_guide,
+        "**🛡️ Today's Safety Checks**",
+        shield_tbl,
+        format_column_guide([("Size Cap", "1.00x = full normal trade size, 0.80x = 80% size, 0.50x = half size")]),
+    ]
+
+    if alp_info is not None:
+        hold_rows = []
+        for p in alp_info.get("positions", [])[:12]:
+            sym_p = str(p.get("symbol", "")).upper()
+            mv = float(p.get("market_value") or 0.0)
+            day_u = float(p.get("unrealized_intraday_pl") or 0.0)
+            day_upct = float(p.get("unrealized_intraday_plpc") or 0.0) * 100.0
+            upl = float(p.get("unrealized_pl") or 0.0)
+            upl_pct = float(p.get("unrealized_plpc") or 0.0) * 100.0
+            hold_rows.append(
+                [
+                    sym_p,
+                    "OPEN",
+                    f"${mv:,.0f}",
+                    f"{fmt_signed_usd(day_u, 0)} ({day_upct:+.1f}%)",
+                    f"{fmt_signed_usd(upl, 0)} ({upl_pct:+.1f}%)",
+                ]
+            )
+        hold_tbl = format_discord_table(
+            ["Ticker", "State", "Worth Now", "Today ($ / %)", "Total ($ / %)"],
+            hold_rows,
+            alignments=["l", "l", "r", "r", "r"],
+            max_col_width=22,
+            max_width=92,
+            empty_text="100% Cash (no open positions)",
+        )
+        hold_guide = format_column_guide(
+            [
+                ("State", "OPEN = currently held live position"),
+                ("Worth Now", "current value of shares"),
+                ("Today ($ / %)", "profit/loss just today"),
+                ("Total ($ / %)", "profit/loss since we bought it"),
+            ]
+        )
+        sections.extend([f"**💼 Alpaca {alp_info['account_mode']} Holdings ({alp_info['positions_count']} OPEN)**", hold_tbl, hold_guide])
+    else:
+        loc_rows = [
+            ["Total Value", f"${snap.total_equity:,.2f}", f"Safe Cash ${snap.cash:,.2f}"],
+            ["Today %", f"{snap.daily_pnl_pct:+.2f}%", "Move vs yesterday"],
+            ["Total Return", f"{snap.total_return_pct:+.2f}%", f"Drawdown {snap.drawdown_pct:.2f}%"],
+        ]
+        loc_tbl = format_discord_table(["Metric", "Value", "Plain English"], loc_rows, alignments=["l", "r", "l"], max_col_width=34, max_width=92)
+        sections.extend(["**💼 Local Stock/ETF Paper Portfolio**", loc_tbl])
+
+    deriv_ret_pct = (deriv_pnl / deriv_inv * 100.0) if deriv_inv > 0 else 0.0
+    deriv_closed = dj.list_positions(status="CLOSED")
+    b80_txt = f"{sc['band_80_pct']:.1f}%" if sc.get("band_80_pct") is not None else "Pending"
+    books_tbl = format_discord_table(
+        ["Book / Report", "State", "Value / Score", "Plain English"],
+        [
+            ["Options & Futures", f"{len(deriv_open)} OPEN / {len(deriv_closed)} CLOSED", f"{fmt_signed_usd(deriv_pnl)} ({deriv_ret_pct:+.1f}%)", f"Reserved ${deriv_inv:,.0f}"],
+            ["AI Forecast Ledger", f"{sc['graded']} / {sc['total']} graded", f"{sc['pending']} pending", "Checked against real closes"],
+            ["AI Accuracy", f"Dir Hit: {hit_txt}", f"80% Band: {b80_txt}", "Higher = more accurate AI"],
+        ],
+        alignments=["l", "l", "r", "l"],
+        max_col_width=28,
+        max_width=92,
+    )
+    sections.extend(["**📐 Options/Futures & AI Report Card**", books_tbl])
+
     payload = {
         "username": "Sentinel AI · Autopilot",
-        "embeds": [
-            {
-                "title": f"📊 {label} ({c.account_mode} · {c.mode})",
-                "color": eq_color,
-                "fields": fields,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            }
-        ],
+        "content": "\n".join(sections),
     }
     plain = f"{label} ({c.account_mode}/{c.mode}): VIX={vix.regime}, SPY=${spy_live:,.2f}"
     return send_alert_message(plain, discord_payload=payload, channel="daily_briefings")
@@ -587,36 +649,105 @@ def _finalize_and_report_cycle(
         or res.new_proposals
     )
     if cfg.send_discord_alerts and should_alert:
-        shown = res.actions_taken[:8]
-        extra = len(res.actions_taken) - len(shown)
-        bullets = "\n".join(f"• {a}" for a in shown)
-        if extra > 0:
-            bullets += f"\n• …and {extra} more (see Dashboard → Autopilot Log)"
-        description = f"{summary_line}\n\n{bullets}" if bullets else summary_line
+        total_closed = res.positions_closed + total_exits
+        mode_short = {"FULL_AUTO_PAPER": "AUTO PAPER", "CO_PILOT": "CO-PILOT", "PAUSED": "PAUSED"}.get(res.mode, res.mode)
+        cyc_rows: list[list[object]] = [
+            ["Account Mode", mode_short, "US Market OPEN (live trading active)" if res.market_open else "US Market CLOSED (waiting for 9:30 AM ET)"],
+            ["Safety Shield", f"{res.combined_risk_multiplier:.2f}x", f"{int(round(res.combined_risk_multiplier * 100))}% of max position size allowed"],
+            ["Positions Opened", f"{res.positions_opened}", "New buys / additions placed this cycle"],
+            ["Positions Closed", f"{total_closed}", f"Exits, trims & stops closed ({res.trailing_stops_updated} trails moved)"],
+            ["Pending Ideas", f"{res.proposals_queued} ({res.new_proposals} new)", "Waiting for approval (not opened yet)"],
+        ]
+        if res.skipped_pending_orders:
+            cyc_rows.append(["Pending Skipped", f"{res.skipped_pending_orders}", "Skipped because an order is already open"])
+        if res.news_blocks:
+            cyc_rows.append(["News Blocks", f"{res.news_blocks}", "Buys blocked by red-flag headlines"])
+        if res.execution_errors:
+            cyc_rows.append(["Errors", f"{res.execution_errors}", "Orders or checks that failed (see below)"])
+
+        cyc_tbl = format_discord_table(
+            ["Check", "Result", "Plain English"],
+            cyc_rows,
+            alignments=["l", "r", "l"],
+            max_col_width=46,
+            max_width=92,
+        )
+
+        # Full-width Actions / Trades table (up to 92 chars — zero abbreviations, zero wrapping!)
+        if res.action_rows:
+            shown_rows = res.action_rows[:8]
+            extra = len(res.action_rows) - len(shown_rows)
+            has_trade_cols = any(r[1] != "—" or r[2] != "—" for r in shown_rows)
+            if has_trade_cols:
+                act_tbl = format_discord_table(
+                    ["Status", "Ticker", "Amount", "Price", "Goal / Realized P&L"],
+                    shown_rows,
+                    alignments=["l", "l", "r", "r", "l"],
+                    max_col_width=40,
+                    max_width=92,
+                )
+                act_guide = format_column_guide(
+                    [
+                        ("Status", "OPENED (new position), ADDED (bought more), TRIMMED (sold part), CLOSED (fully exited), IDEA (waiting for approval — NOT opened yet)"),
+                        ("Amount", "dollars traded"),
+                        ("Goal / Realized P&L", "target gain & stop risk on opens, or realized profit/loss on closes"),
+                    ]
+                )
+            else:
+                compact_rows = [[r[0], r[4]] for r in shown_rows]
+                act_tbl = format_discord_table(
+                    ["Status", "Event Detail"],
+                    compact_rows,
+                    alignments=["l", "l"],
+                    max_col_width=76,
+                    max_width=92,
+                )
+                act_guide = format_column_guide(
+                    [("Status", "CLOSED (exited) or TRAIL UP (stop moved up)"), ("Event Detail", "what triggered this cycle")]
+                )
+        elif res.actions_taken:
+            shown = res.actions_taken[:8]
+            extra = len(res.actions_taken) - len(shown)
+            act_tbl = format_discord_table(
+                ["#", "Event / Outcome"],
+                [[f"#{i + 1}", a] for i, a in enumerate(shown)],
+                alignments=["r", "l"],
+                max_col_width=82,
+                max_width=92,
+            )
+            act_guide = format_column_guide([("Event / Outcome", "exact trade, exit, or safety notice this cycle")])
+        else:
+            extra = 0
+            act_tbl = ""
+            act_guide = ""
 
         if res.circuit_breaker_tripped:
             title = f"🚨 Autopilot Circuit-Breaker Tripped ({res.mode})"
-            color = 0xEF4444
         elif res.execution_errors and not res.auto_trades_executed:
             title = f"⚠️ Autopilot Execution Error ({res.mode})"
-            color = 0xEF4444
-        elif res.execution_errors or total_exits:
-            title = f"🤖 Autopilot Cycle Report ({res.mode})"
-            color = 0xF59E0B
+        elif res.positions_opened and total_closed:
+            title = f"🔄 Positions OPENED ({res.positions_opened}) & CLOSED ({total_closed}) · {res.mode}"
+        elif total_closed:
+            title = f"🏁 Position(s) CLOSED ({total_closed}) · {res.mode}"
+        elif res.positions_opened:
+            title = f"🟢 Position(s) OPENED ({res.positions_opened}) · {res.mode}"
+        elif res.new_proposals:
+            title = f"💡 {res.new_proposals} New Trade Idea(s) — NOT Opened Yet ({res.mode})"
         else:
             title = f"🤖 Autopilot Cycle Report ({res.mode})"
-            color = 0x10B981
+
+        desc_parts = [f"### {title}", cyc_tbl]
+        if act_tbl:
+            desc_parts.append("**Positions & Events This Cycle:**\n" + act_tbl)
+            if extra > 0:
+                desc_parts.append(f"• …and {extra} more (see Dashboard → Autopilot Log)")
+            desc_parts.append(act_guide)
+        if note:
+            desc_parts.append(f"**Note:** {note}")
 
         payload = {
             "username": "Sentinel AI · Autopilot",
-            "embeds": [
-                {
-                    "title": title,
-                    "description": description,
-                    "color": color,
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                }
-            ],
+            "content": "\n".join(desc_parts),
         }
         try:
             send_alert_message(
@@ -696,6 +827,9 @@ def run_autopilot_cycle(
             res.stock_exits_triggered += rep.stock_stops_filled + rep.stock_targets_filled
             res.deriv_exits_triggered += rep.deriv_closed
             res.actions_taken.extend(rep.events)
+            for ev in rep.events:
+                ev_tag = "CLOSED" if ("STOP" in ev.upper() or "TARGET" in ev.upper() or "CLOSED" in ev.upper()) else "TRAIL UP"
+                res.action_rows.append([ev_tag, "—", "—", "—", ev])
         except Exception:
             pass
 
@@ -714,6 +848,7 @@ def run_autopilot_cycle(
                 res.trailing_stops_updated += 1
                 msg = f"Trailing stop ratcheted UP on {sym}: ${cur_stop:,.2f} → ${candidate_stop:,.2f} (live ${live_p:,.2f})."
                 res.actions_taken.append(msg)
+                res.action_rows.append(["TRAIL UP", sym, "—", f"${live_p:,.2f}", f"Stop ${cur_stop:,.2f}->${candidate_stop:,.2f}"])
                 st_db.log_event("TRAILING_STOP", msg, severity="INFO")
 
     # Trigger any hit stop-losses or take-profits
@@ -722,12 +857,15 @@ def run_autopilot_cycle(
         for t_msg in triggered:
             res.stock_exits_triggered += 1
             res.actions_taken.append(t_msg)
+            res.action_rows.append(["CLOSED", "—", "—", "—", t_msg])
             st_db.log_event("AUTO_EXIT", t_msg, severity="WARNING")
 
     # 4. Monitor open Options & Futures Paper positions (50% profit, 45% stop, 21 DTE, bracket stops)
     d_exits, d_notes = _manage_open_derivatives_positions(c, dj, st_db, price_cache)
     res.deriv_exits_triggered += d_exits
     res.actions_taken.extend(d_notes)
+    for dn in d_notes:
+        res.action_rows.append(["CLOSED", "—", "—", "—", dn])
 
     # 5. Check Daily Loss & Max Drawdown Circuit-Breakers
     snap = bk.get_snapshot(price_cache, record_history=True)
@@ -847,6 +985,7 @@ def run_autopilot_cycle(
             res.news_blocks += 1
             msg = f"NEWS SHIELD BLOCKED {sig.action} {sig.ticker}: {news_rep.summary}"
             res.actions_taken.append(msg)
+            res.action_rows.append(["NEWS BLOCK", sig.ticker, f"${trade_dollars:,.0f}", f"${sig.current_price:,.2f}", news_rep.summary[:24]])
             st_db.log_event("NEWS_SHIELD", msg, severity="WARNING")
             continue
         if news_rep and news_rep.size_multiplier < 1.0:
@@ -936,13 +1075,45 @@ def run_autopilot_cycle(
                     except Exception:
                         pass
                 res.auto_trades_executed += 1
-                msg = f"FULL-AUTO {side_word} {sig.ticker} ${trade_dollars:,.0f} @ ${sig.current_price:,.2f} (Score {sig.confluence_score:.0f}/100)"
+                goal_pct = ((sig.take_profit_price / sig.current_price) - 1.0) * 100.0 if sig.current_price > 0 else 0.0
+                stop_pct = ((sig.stop_loss_price / sig.current_price) - 1.0) * 100.0 if sig.current_price > 0 else 0.0
+                existing_pos = scan_positions.get(sym_u)
+                if side_word == "BUY":
+                    res.positions_opened += 1
+                    status_lbl = "ADDED" if (sig.action == "ADD" or existing_pos) else "OPENED"
+                    gain_d = trade_dollars * (goal_pct / 100.0)
+                    risk_d = trade_dollars * (abs(stop_pct) / 100.0)
+                    detail_txt = f"Goal {goal_pct:+.1f}% (+${gain_d:,.0f}) · Stop {stop_pct:+.1f}% (-${risk_d:,.0f})"
+                else:
+                    res.positions_closed += 1
+                    status_lbl = "TRIMMED" if sig.action == "TRIM" else "CLOSED"
+                    avg_c = float((existing_pos or {}).get("avg_cost") or 0.0)
+                    if avg_c > 0 and sig.current_price > 0:
+                        est_ret = ((sig.current_price / avg_c) - 1.0) * 100.0
+                        est_pnl = trade_dollars * (1.0 - (avg_c / sig.current_price))
+                        pnl_word = "profit" if est_pnl >= 0 else "loss"
+                        detail_txt = f"Realized {fmt_signed_usd(est_pnl, 0)} ({est_ret:+.1f}% {pnl_word})"
+                    else:
+                        detail_txt = f"Exited @ ${sig.current_price:,.2f}"
+                msg = f"{status_lbl} {sig.ticker} ${trade_dollars:,.0f} @ ${sig.current_price:,.2f} ({detail_txt} · Score {sig.confluence_score:.0f}/100)"
                 res.actions_taken.append(msg)
+                res.action_rows.append(
+                    [
+                        status_lbl,
+                        sig.ticker,
+                        f"${trade_dollars:,.0f}",
+                        f"${sig.current_price:,.2f}",
+                        detail_txt,
+                    ]
+                )
                 st_db.log_event("AUTO_EXECUTION", msg, severity="SUCCESS")
             except Exception as exc:
                 res.execution_errors += 1
                 err_msg = f"AUTO-EXEC ERROR {side_word} {sig.ticker}: {exc}"
                 res.actions_taken.append(err_msg)
+                res.action_rows.append(
+                    ["ERROR", sig.ticker, f"${trade_dollars:,.0f}", f"${sig.current_price:,.2f}", str(exc)[:24]]
+                )
                 st_db.log_event("ERROR", err_msg, severity="ERROR")
         else:
             # A re-scan refreshes an already-pending proposal; only a genuinely new one is alert-worthy.
@@ -962,9 +1133,20 @@ def run_autopilot_cycle(
             res.proposals_queued += 1
             if is_new_proposal:
                 res.new_proposals += 1
+                goal_pct = ((sig.take_profit_price / sig.current_price) - 1.0) * 100.0 if sig.current_price > 0 else 0.0
+                idea_tag = {"BUY": "IDEA:OPEN", "ADD": "IDEA:ADD", "TRIM": "IDEA:TRIM", "SELL": "IDEA:CLOSE"}.get(sig.action, f"IDEA:{sig.action}")
                 res.actions_taken.append(
-                    f"NEW PROPOSAL {sig.action} {sig.ticker} ${trade_dollars:,.0f} @ ${sig.current_price:,.2f} "
+                    f"NEW PROPOSAL ({idea_tag}) {sig.ticker} ${trade_dollars:,.0f} @ ${sig.current_price:,.2f} "
                     f"(Score {sig.confluence_score:.0f}/100) — awaiting your approval"
+                )
+                res.action_rows.append(
+                    [
+                        idea_tag,
+                        sig.ticker,
+                        f"${trade_dollars:,.0f}",
+                        f"${sig.current_price:,.2f}",
+                        f"{goal_pct:+.1f}% ({sig.confluence_score:.0f}/100)",
+                    ]
                 )
 
     return _finalize_and_report_cycle(res, c, st_db)

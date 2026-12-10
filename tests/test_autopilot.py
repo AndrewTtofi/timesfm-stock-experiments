@@ -515,7 +515,7 @@ def test_autopilot_cycle_outputs_for_every_scenario(tmp_path: Path, monkeypatch)
     assert r1.mode == "PAUSED"
     assert "CIRCUIT-BREAKER TRIPPED" in r1.summary
     assert {c["channel"] for c in discord_calls} == {"autopilot", "market_alerts"}
-    assert discord_calls[0]["payload"]["embeds"][0]["color"] == 0xEF4444
+    assert "🚨 Autopilot Circuit-Breaker Tripped" in discord_calls[0]["payload"]["content"]
 
     # --- Scenario 2: PAUSED + Market CLOSED + offline AND live deriv exits accumulate (+=) & alert Discord ---
     discord_calls.clear()
@@ -535,8 +535,8 @@ def test_autopilot_cycle_outputs_for_every_scenario(tmp_path: Path, monkeypatch)
     assert "4 exits" in r2.summary
     assert "Market CLOSED" in r2.summary
     assert len(discord_calls) == 1
-    assert "OFFLINE EXIT SPY" in discord_calls[0]["payload"]["embeds"][0]["description"]
-    assert "LIVE DERIV EXIT QQQ" in discord_calls[0]["payload"]["embeds"][0]["description"]
+    assert "OFFLINE EXIT SPY" in discord_calls[0]["payload"]["content"]
+    assert "LIVE DERIV EXIT QQQ" in discord_calls[0]["payload"]["content"]
 
     # Reset replay/deriv mocks for remaining scenarios
     monkeypatch.setattr(ae, "replay_missed_stops_and_targets", _empty_replay)
@@ -566,7 +566,7 @@ def test_autopilot_cycle_outputs_for_every_scenario(tmp_path: Path, monkeypatch)
     assert "1 errors" in r4.summary
     assert any("AUTO-EXEC ERROR BUY NVDA" in a for a in r4.actions_taken)
     assert len(discord_calls) == 1
-    assert discord_calls[0]["payload"]["embeds"][0]["color"] == 0xEF4444
+    assert "⚠️ Autopilot Execution Error" in discord_calls[0]["payload"]["content"]
 
     # --- Scenario 5: CO_PILOT queues new proposal (alerts Discord), then re-scan stays quiet ---
     discord_calls.clear()
@@ -594,4 +594,4 @@ def test_autopilot_cycle_outputs_for_every_scenario(tmp_path: Path, monkeypatch)
     assert r6.auto_trades_executed == 0
     assert r6.proposals_queued == 10 and r6.new_proposals == 10
     assert len(discord_calls) == 1
-    assert "…and 2 more" in discord_calls[0]["payload"]["embeds"][0]["description"]
+    assert "…and 2 more" in discord_calls[0]["payload"]["content"]

@@ -12,7 +12,13 @@ import pandas as pd
 from app.analytics import asset_links
 from src.evaluation.prediction_ledger import LivePredictionLedger
 from src.models.timesfm_2p5 import TimesFM2p5Forecaster
-from src.trading.alerts import send_alert_message
+from src.trading.alerts import (
+    _trim_embed_text,
+    fmt_signed_usd,
+    format_column_guide,
+    format_discord_table,
+    send_alert_message,
+)
 from src.trading.broker_bridge import fetch_realtime_quote, get_alpaca_account_info
 from src.trading.derivatives_paper import DerivativesPaperJournal
 from src.trading.derivatives_planner import (
@@ -55,6 +61,8 @@ class EvaluatedChallenge:
     holdings_summary: str
     holdings: list[dict[str, Any]]
     goal_note: str
+    day_pnl_dollars: float = 0.0
+    day_pnl_pct: float = 0.0
 
 
 class ParallelChallengeStore:
@@ -93,8 +101,36 @@ class ParallelChallengeStore:
                     deriv_ids_json TEXT NOT NULL DEFAULT '[]',
                     goal_note TEXT NOT NULL DEFAULT ''
                 );
+                CREATE TABLE IF NOT EXISTS challenge_daily_snapshots (
+                    challenge_id INTEGER NOT NULL,
+                    snap_date TEXT NOT NULL,
+                    value REAL NOT NULL,
+                    PRIMARY KEY (challenge_id, snap_date)
+                );
                 """
             )
+
+    def record_and_get_prev_value(self, challenge_id: int, snap_date: str, current_value: float) -> float | None:
+        """Persist today's latest challenge value and return the most recent prior day's value."""
+        with self._connect() as conn:
+            prev_row = conn.execute(
+                """
+                SELECT value FROM challenge_daily_snapshots
+                WHERE challenge_id = ? AND snap_date < ?
+                ORDER BY snap_date DESC
+                LIMIT 1
+                """,
+                (int(challenge_id), snap_date),
+            ).fetchone()
+            conn.execute(
+                """
+                INSERT INTO challenge_daily_snapshots (challenge_id, snap_date, value)
+                VALUES (?, ?, ?)
+                ON CONFLICT(challenge_id, snap_date) DO UPDATE SET value = excluded.value
+                """,
+                (int(challenge_id), snap_date, float(current_value)),
+            )
+        return float(prev_row["value"]) if prev_row is not None else None
 
     def create_challenge(
         self,
@@ -250,11 +286,16 @@ def evaluate_all_challenges(
                 mv = float(p.get("market_value") or 0.0)
                 upl = float(p.get("unrealized_pl") or 0.0)
                 upl_pct = float(p.get("unrealized_plpc") or 0.0) * 100.0
+                day_u = float(p.get("unrealized_intraday_pl") or 0.0)
+                day_upct = float(p.get("unrealized_intraday_plpc") or 0.0) * 100.0
                 holdings_eval.append(
                     {
                         "ticker": sym,
+                        "status": "OPEN",
                         "qty": round(float(p.get("qty") or 0.0), 4),
                         "value": round(mv, 2),
+                        "day_pnl": round(day_u, 2),
+                        "day_ret_pct": round(day_upct, 2),
                         "pnl": round(upl, 2),
                         "ret_pct": round(upl_pct, 2),
                         "detail": f"{sym}: ${mv:,.0f} ({upl:+,.2f})",
@@ -313,6 +354,7 @@ def evaluate_all_challenges(
                 holdings_eval.append(
                     {
                         "ticker": sym,
+                        "status": "OPEN",
                         "invested": round(inv, 2),
                         "entry": round(entry_p, 2),
                         "live": round(live_p, 2),
@@ -328,6 +370,18 @@ def evaluate_all_challenges(
         pnl_d = cur_val - init_cap
         ret_pct = (pnl_d / init_cap) * 100.0 if init_cap > 0 else 0.0
         alpha = ret_pct - bm_ret
+
+        # Compute Today's P&L ($ and %) for every challenge type
+        if mode == "ALPACA_DEMO" and alp_cache is not None:
+            day_pnl_d = float(alp_cache.get("day_pnl") or 0.0)
+            day_pnl_pct = float(alp_cache.get("day_pnl_pct") or 0.0)
+            st.record_and_get_prev_value(cid, today.isoformat(), cur_val)
+        else:
+            prev_val = st.record_and_get_prev_value(cid, today.isoformat(), cur_val)
+            base_val = prev_val if (prev_val is not None and prev_val > 0) else init_cap
+            day_pnl_d = cur_val - base_val
+            day_pnl_pct = (day_pnl_d / base_val) * 100.0 if base_val > 0 else 0.0
+
         h_summary = " · ".join(str(x["detail"]) for x in holdings_eval[:5]) if holdings_eval else "100% Cash"
 
         results.append(
@@ -358,6 +412,8 @@ def evaluate_all_challenges(
                 holdings_summary=h_summary,
                 holdings=holdings_eval,
                 goal_note=str(r.get("goal_note") or ""),
+                day_pnl_dollars=round(day_pnl_d, 2),
+                day_pnl_pct=round(day_pnl_pct, 2),
             )
         )
 
@@ -571,36 +627,69 @@ def dispatch_all_parallel_challenges_to_discord(
     for ev in evals:
         by_channel.setdefault(ev.discord_channel, []).append(ev)
 
-    color_map = {"STOCKS": 0x10B981, "OPTIONS": 0x38BDF8, "FUTURES": 0xF59E0B, "GROWTH": 0xA78BFA}
     for ch_key, items in by_channel.items():
-        fields = []
+        top_cls = items[0].asset_class
+        ch_sections: list[str] = [f"### 📡 {label} · {top_cls.title()} Channel ({len(items)} Active)"]
         for ev in items:
             mood = "🟢" if ev.pnl_dollars >= 0 else "🔴"
-            fields.append(
-                {
-                    "name": f"{mood} {ev.name} (Day {ev.day_number}/{ev.duration_days})",
-                    "value": (
-                        f"**Timeline:** `{ev.start_date}` → `{ev.end_date}` (`{ev.days_remaining}d left`)\n"
-                        f"**Initial:** `${ev.initial_capital:,.0f}` → **Now:** `${ev.current_value:,.2f}` "
-                        f"(`{ev.pnl_dollars:+,.2f}` / `{ev.return_pct:+.2f}%`)\n"
-                        f"**Invested / Safe Cash:** `${ev.invested_value:,.0f}` / `${ev.cash_value:,.0f}` · "
-                        f"**vs {ev.benchmark_ticker}:** `{ev.alpha_vs_benchmark_pct:+.2f}%`\n"
-                        f"**Holdings:** {ev.holdings_summary[:350]}"
-                    ),
-                    "inline": False,
-                }
+            today_word = "Up today" if ev.day_pnl_dollars >= 0 else "Down today"
+            total_word = "Profit since start" if ev.pnl_dollars >= 0 else "Loss since start"
+            goal_word = (
+                f"Beating {ev.benchmark_ticker} goal"
+                if ev.alpha_vs_benchmark_pct >= 0
+                else f"Behind {ev.benchmark_ticker} goal"
             )
-        top_cls = items[0].asset_class
+            score_tbl = format_discord_table(
+                ["Metric", "Value", "Plain English"],
+                [
+                    ["Started With", f"${ev.initial_capital:,.0f}", f"Start {ev.start_date} (Day {ev.day_number}/{ev.duration_days} · {ev.progress_pct:.0f}% done)"],
+                    ["Worth Now", f"${ev.current_value:,.2f}", f"Invested ${ev.invested_value:,.0f} · Safe Cash ${ev.cash_value:,.0f}"],
+                    ["Today ($ / %)", f"{fmt_signed_usd(ev.day_pnl_dollars)} ({ev.day_pnl_pct:+.2f}%)", today_word],
+                    ["Total ($ / %)", f"{fmt_signed_usd(ev.pnl_dollars)} ({ev.return_pct:+.2f}%)", total_word],
+                    [f"Goal vs {ev.benchmark_ticker}", f"{ev.alpha_vs_benchmark_pct:+.2f}%", f"{goal_word} ({ev.benchmark_ticker} {ev.benchmark_return_pct:+.2f}%)"],
+                ],
+                alignments=["l", "r", "l"],
+                max_col_width=44,
+                max_width=92,
+            )
+            ch_sections.append(f"**{mood} {ev.name} ({ev.days_remaining}d left)**")
+            ch_sections.append(score_tbl)
+            if ev.holdings:
+                h_rows = []
+                for h in ev.holdings[:8]:
+                    day_txt = fmt_signed_usd(float(h["day_pnl"]), 0) if "day_pnl" in h else "—"
+                    h_state = str(h.get("status") or "OPEN").upper()
+                    h_rows.append(
+                        [
+                            str(h.get("ticker", ""))[:10],
+                            h_state,
+                            f"${float(h.get('value', 0)):,.0f}",
+                            day_txt,
+                            f"{fmt_signed_usd(float(h.get('pnl', 0)), 0)} ({float(h.get('ret_pct', 0)):+.1f}%)",
+                        ]
+                    )
+                h_tbl = format_discord_table(
+                    ["Ticker", "State", "Worth Now", "Today $", "Total ($ / %)"],
+                    h_rows,
+                    alignments=["l", "l", "r", "r", "r"],
+                    max_col_width=22,
+                    max_width=92,
+                )
+                ch_sections.append(h_tbl)
+            ch_sections.append(
+                format_column_guide(
+                    [
+                        ("State", "OPEN (still active) or CLOSED (already exited)"),
+                        ("Today ($ / %)", "gained (+) or lost (-) today"),
+                        ("Total ($ / %)", "profit (+) or loss (-) since day 1"),
+                        (f"Goal vs {ev.benchmark_ticker}", "+% beating S&P 500, -% behind"),
+                    ]
+                )
+            )
+
         payload = {
             "username": f"Sentinel AI · {top_cls.title()} Desk",
-            "embeds": [
-                {
-                    "title": f"📡 {label} · {top_cls.title()} Channel ({len(items)} Active)",
-                    "color": color_map.get(top_cls, 0x38BDF8),
-                    "fields": fields[:25],
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                }
-            ],
+            "content": "\n".join(ch_sections),
         }
         try:
             results[ch_key] = send_alert_message(
@@ -611,31 +700,46 @@ def dispatch_all_parallel_challenges_to_discord(
         except Exception as exc:
             results[ch_key] = [f"Error: {exc}"]
 
-    # 2. Master Head-to-Head Leaderboard posted to #model-leaderboard
+    # 2. Master Head-to-Head Leaderboard posted to #model-leaderboard (full-width table)
     ranked = sorted(evals, key=lambda x: x.return_pct, reverse=True)
-    medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣", "6️⃣"]
-    lb_lines = []
+    lb_rows = []
     for idx, ev in enumerate(ranked):
-        m = medals[idx] if idx < len(medals) else f"#{idx + 1}"
-        lb_lines.append(
-            f"{m} **{ev.name}** (`{ev.asset_class}` · Day {ev.day_number}/{ev.duration_days})\n"
-            f"   `${ev.initial_capital:,.0f}` → `${ev.current_value:,.2f}` (**`{ev.return_pct:+.2f}%`** · `{ev.pnl_dollars:+,.2f}`) · Alpha vs {ev.benchmark_ticker}: **`{ev.alpha_vs_benchmark_pct:+.2f}%`**"
+        short_name = ev.name.replace("Challenge ", "").split("·")[-1].strip()[:22]
+        vs_tag = "Ahead" if ev.alpha_vs_benchmark_pct >= 0 else "Behind"
+        lb_rows.append(
+            [
+                f"#{idx + 1}",
+                short_name,
+                f"${ev.current_value:,.2f}",
+                f"{fmt_signed_usd(ev.day_pnl_dollars, 0)} ({ev.day_pnl_pct:+.1f}%)",
+                f"{fmt_signed_usd(ev.pnl_dollars, 0)} ({ev.return_pct:+.1f}%)",
+                f"{ev.alpha_vs_benchmark_pct:+.2f}% ({vs_tag})",
+            ]
         )
     bm_ref = ranked[0]
+    lb_tbl = format_discord_table(
+        ["#", "Challenge", "Worth Now", "Today ($ / %)", "Total ($ / %)", f"vs {bm_ref.benchmark_ticker} Goal"],
+        lb_rows,
+        alignments=["r", "l", "r", "r", "r", "r"],
+        max_col_width=22,
+        max_width=92,
+    )
+    lb_guide = format_column_guide(
+        [
+            ("Worth Now", "current total value"),
+            ("Today ($ / %)", "gained (+) or lost (-) today"),
+            ("Total ($ / %)", "total profit (+) or loss (-) since day 1"),
+            (f"vs {bm_ref.benchmark_ticker} Goal", "+% (Ahead) beating S&P 500, -% (Behind) trailing"),
+        ]
+    )
     lb_payload = {
         "username": "Sentinel AI · Leaderboard",
-        "embeds": [
-            {
-                "title": f"🏆 Parallel Experiments Leaderboard — {label}",
-                "description": (
-                    f"Tracking **{len(ranked)} live parallel challenges** simultaneously across Stocks, Options & Futures "
-                    f"vs. **{bm_ref.benchmark_ticker}** (`${bm_ref.benchmark_start_price:,.2f}` → `${bm_ref.benchmark_live_price:,.2f}`, `{bm_ref.benchmark_return_pct:+.2f}%`).\n\n"
-                    + "\n".join(lb_lines)
-                )[:4000],
-                "color": 0x10B981,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            }
-        ],
+        "content": (
+            f"### 🏆 Parallel Experiments Leaderboard — {label}\n"
+            f"Benchmark **{bm_ref.benchmark_ticker}**: `${bm_ref.benchmark_start_price:,.2f}` → "
+            f"`${bm_ref.benchmark_live_price:,.2f}` (**`{bm_ref.benchmark_return_pct:+.2f}%`**)\n"
+            f"{lb_tbl}\n{lb_guide}"
+        ),
     }
     try:
         results["leaderboard"] = send_alert_message(
@@ -646,25 +750,26 @@ def dispatch_all_parallel_challenges_to_discord(
     except Exception as exc:
         results["leaderboard"] = [f"Error: {exc}"]
 
-    # 3. Prediction Ledger Scorecard posted to #prediction-ledger
+    # 3. Prediction Ledger Scorecard posted to #prediction-ledger (full-width table)
     sc = led.get_scorecard()
-    hit_txt = f"{sc['hit_rate_pct']:.1f}%" if sc.get("hit_rate_pct") is not None else "Pending maturation"
-    b80_txt = f"{sc['band_80_pct']:.1f}%" if sc.get("band_80_pct") is not None else "Pending maturation"
+    hit_txt = f"{sc['hit_rate_pct']:.1f}%" if sc.get("hit_rate_pct") is not None else "Pending"
+    b80_txt = f"{sc['band_80_pct']:.1f}%" if sc.get("band_80_pct") is not None else "Pending"
+    led_tbl = format_discord_table(
+        ["Metric", "Value", "What It Means"],
+        [
+            ["Total Logged", str(sc["total"]), "Forecasts saved before outcome was known"],
+            ["Pending Grading", str(sc["pending"]), "Waiting for target date to arrive"],
+            ["Graded Outcomes", str(sc["graded"]), "Checked against real market closes"],
+            ["Direction Hit", hit_txt, "% of times AI called up vs down right"],
+            ["80% Range Band", b80_txt, "% of real prices landing inside AI's band"],
+        ],
+        alignments=["l", "r", "l"],
+        max_col_width=46,
+        max_width=92,
+    )
     led_payload = {
         "username": "Sentinel AI · Prediction Ledger",
-        "embeds": [
-            {
-                "title": f"🎯 Live AI Prediction Report Card — {label}",
-                "description": (
-                    f"• **Total Logged Forecasts:** `{sc['total']}`\n"
-                    f"• **Pending Future Grading:** `{sc['pending']}`\n"
-                    f"• **Graded Against Real Outcomes:** `{sc['graded']}`\n"
-                    f"• **Direction Hit Rate:** `{hit_txt}` · **80% Range Honesty:** `{b80_txt}`"
-                ),
-                "color": 0xA78BFA,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            }
-        ],
+        "content": f"### 🎯 Live AI Prediction Report Card — {label}\n{led_tbl}",
     }
     try:
         results["prediction_ledger"] = send_alert_message(

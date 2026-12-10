@@ -110,6 +110,143 @@ def format_suggestions_message(
     return "\n".join(lines)
 
 
+def fmt_signed_usd(value: float, decimals: int = 2) -> str:
+    """Format signed USD cleanly as +$123.45 or -$123.45 (sign before the dollar symbol)."""
+    sign = "+" if value >= 0 else "-"
+    return f"{sign}${abs(value):,.{decimals}f}"
+
+
+def format_discord_table(
+    headers: list[str],
+    rows: list[list[object]],
+    alignments: list[str] | None = None,
+    max_col_width: int = 38,
+    empty_text: str = "(none)",
+    max_width: int = 92,
+) -> str:
+    """Render a crisp, aligned monospaced table inside a Discord code block.
+
+    Defaults to ``max_width=92`` for full-width Discord messages (``content``). Pass
+    ``max_width=52`` when placing a table inside a narrow Discord Embed card.
+    """
+    if not headers:
+        return f"```\n{empty_text}\n```"
+
+    def _clean(val: object, limit: int) -> str:
+        s = " ".join(str(val if val is not None else "—").split())
+        if len(s) > limit:
+            return s[: max(limit - 1, 1)] + "…"
+        return s
+
+    n_cols = len(headers)
+    aligns = list(alignments) if alignments else ["l"] * n_cols
+    while len(aligns) < n_cols:
+        aligns.append("l")
+
+    hdrs = [_clean(h, max_col_width) for h in headers]
+    cleaned_rows: list[list[str]] = []
+    for row in rows:
+        r_list = list(row)[:n_cols]
+        while len(r_list) < n_cols:
+            r_list.append("—")
+        cleaned_rows.append([_clean(cell, max_col_width) for cell in r_list])
+
+    if not cleaned_rows:
+        cleaned_rows = [[empty_text] + [""] * (n_cols - 1)]
+
+    widths = [len(h) for h in hdrs]
+    for r in cleaned_rows:
+        for i, cell in enumerate(r):
+            if len(cell) > widths[i]:
+                widths[i] = len(cell)
+
+    gap = 2
+    if n_cols > 1 and (sum(widths) + gap * (n_cols - 1)) > max_width:
+        gap = 1
+
+    # Shrink widest columns proportionally until guaranteed <= max_width
+    while n_cols > 0 and (sum(widths) + gap * max(n_cols - 1, 0)) > max_width:
+        widest = max(range(n_cols), key=lambda idx: widths[idx])
+        if widths[widest] <= 4:
+            break
+        widths[widest] -= 1
+
+    hdrs = [_clean(h, widths[i]) for i, h in enumerate(hdrs)]
+    cleaned_rows = [[_clean(cell, widths[i]) for i, cell in enumerate(r)] for r in cleaned_rows]
+
+    sep_str = " " * gap
+
+    def _fmt_row(cells: list[str]) -> str:
+        parts = []
+        for i, cell in enumerate(cells):
+            w = widths[i]
+            parts.append(cell.rjust(w) if aligns[i] == "r" else cell.ljust(w))
+        return sep_str.join(parts).rstrip()
+
+    total_w = min(max_width, sum(widths) + gap * max(n_cols - 1, 0))
+    sep = "─" * total_w
+    lines = [_fmt_row(hdrs), sep] + [_fmt_row(r) for r in cleaned_rows]
+    return "```\n" + "\n".join(lines) + "\n```"
+
+
+def format_column_guide(columns: list[tuple[str, str]]) -> str:
+    """Render a concise plain-English legend explaining every column in a Discord table."""
+    if not columns:
+        return ""
+    items = [f"`{name}` = {desc}" for name, desc in columns]
+    return "📖 **Columns:** " + " · ".join(items)
+
+
+def split_discord_content(content: str, limit: int = 1950) -> list[str]:
+    """Split a long full-width Discord message into chunks <= limit without breaking ``` code blocks."""
+    text = content.strip()
+    if len(text) <= limit:
+        return [text]
+
+    chunks: list[str] = []
+    cur_lines: list[str] = []
+    cur_len = 0
+    in_code = False
+
+    def _flush() -> None:
+        nonlocal cur_lines, cur_len
+        if not cur_lines:
+            return
+        body = "\n".join(cur_lines).rstrip()
+        if in_code:
+            body += "\n```"
+        chunks.append(body)
+        cur_lines = ["```"] if in_code else []
+        cur_len = len(cur_lines[0]) if cur_lines else 0
+
+    for line in text.splitlines():
+        is_fence = line.strip().startswith("```")
+        extra = len(line) + (1 if cur_lines else 0) + (4 if in_code else 0)
+        if cur_lines and (cur_len + extra) > limit:
+            _flush()
+        cur_lines.append(line)
+        cur_len += len(line) + (1 if len(cur_lines) > 1 else 0)
+        if is_fence:
+            in_code = not in_code
+
+    if cur_lines:
+        body = "\n".join(cur_lines).rstrip()
+        if in_code:
+            body += "\n```"
+        chunks.append(body)
+    return [c for c in chunks if c and c != "```\n```"]
+
+
+def _trim_embed_text(text: str, limit: int = 1020) -> str:
+    """Safely trim text to Discord's embed field (1024) or description (4096) limit without breaking code fences."""
+    if len(text) <= limit:
+        return text
+    cut = text[: max(limit - 8, 10)].rstrip()
+    if cut.count("```") % 2 == 1:
+        cut += "\n```"
+    return cut + "\n…"
+
+
 def build_discord_suggestions_payload(
     suggestions: list[TradeSuggestion],
     equity: float,
@@ -118,7 +255,7 @@ def build_discord_suggestions_payload(
     mode_label: str = "Paper Advisory",
     fills: list[dict[str, object]] | None = None,
 ) -> dict[str, Any]:
-    """Build a rich, color-coded Discord Webhook embed payload with clickable links & risk guardrails."""
+    """Build a rich, color-coded Discord Webhook embed payload with aligned tables & plain-English column guides."""
     actionable = [s for s in suggestions if s.action != "HOLD"]
     has_sell = any(s.action == "SELL" for s in actionable)
     has_buy = any(s.action in ("BUY", "ADD") for s in actionable)
@@ -131,63 +268,137 @@ def build_discord_suggestions_payload(
     else:
         color = 0x38BDF8  # Cyan / Neutral
 
+    invested = max(equity - cash, 0.0)
+    cash_pct = (cash / equity * 100.0) if equity > 0 else 0.0
+    snap_tbl = format_discord_table(
+        ["Metric", "Value", "Plain English"],
+        [
+            ["Total Value", f"${equity:,.2f}", "Total account worth right now"],
+            ["Safe Cash", f"${cash:,.2f}", f"{cash_pct:.0f}% sitting safely in cash"],
+            ["Invested", f"${invested:,.2f}", "Money currently in stocks & ETFs"],
+            ["Drawdown", f"{drawdown_pct:+.1f}%", "Drop from account peak (0% = at high)"],
+            ["Ideas Now", f"{len(actionable)}", "Actionable buy/sell trades found"],
+        ],
+        alignments=["l", "r", "l"],
+        max_col_width=40,
+        max_width=92,
+    )
+    snap_embed_tbl = format_discord_table(
+        ["Metric", "Value", "Note"],
+        [
+            ["Total Value", f"${equity:,.2f}", "Worth now"],
+            ["Safe Cash", f"${cash:,.2f}", f"{cash_pct:.0f}% cash"],
+            ["Drawdown", f"{drawdown_pct:+.1f}%", "From peak"],
+        ],
+        alignments=["l", "r", "l"],
+        max_col_width=18,
+        max_width=52,
+    )
     fields: list[dict[str, Any]] = [
         {
-            "name": "Portfolio Snapshot",
-            "value": (
-                f"**Equity:** `${equity:,.2f}` · **Cash:** `${cash:,.2f}` · "
-                f"**Drawdown:** `{drawdown_pct:.1f}%` · **Actionable:** `{len(actionable)}`"
-            ),
+            "name": "💼 Portfolio Snapshot",
+            "value": _trim_embed_text(snap_embed_tbl, 1020),
             "inline": False,
         }
+    ]
+
+    content_parts: list[str] = [
+        f"### 📡 Sentinel AI Market Recommendations · {mode_label}",
+        snap_tbl,
     ]
 
     if not actionable:
         fields.append(
             {
-                "name": "Status",
+                "name": "📋 Trade Recommendations",
                 "value": "All tracked assets are within target volatility-adjusted bands. No trades recommended right now.",
                 "inline": False,
             }
         )
+        content_parts.append("All tracked assets are within target bands — no trades recommended right now.")
     else:
-        emoji_map = {"BUY": "🟢", "ADD": "🔵", "TRIM": "🟠", "SELL": "🔴"}
-        for s in actionable[:10]:
+        act_labels = {"BUY": "OPEN", "ADD": "ADD", "TRIM": "TRIM", "SELL": "CLOSE"}
+        rec_rows: list[list[object]] = []
+        link_bits: list[str] = []
+        for s in actionable[:8]:
             links = asset_links(s.ticker)
             sign = "+" if s.suggested_dollars >= 0 else "-"
-            icon = emoji_map.get(s.action, "⚪")
-            earn_line = f"\n⚠️ **{s.earnings_warning}**" if s.earnings_warning != "None" else ""
-            val = (
-                f"**Order:** `{sign}${abs(s.suggested_dollars):,.0f}` ({abs(s.suggested_shares):.3f} sh @ `${s.current_price:,.2f}`)\n"
-                f"**Score:** `{s.confluence_score:.0f}/100` · **Trend:** {s.trend} · **Projected:** `{s.projected_move_pct:+.2f}%`\n"
-                f"**Stop-Loss:** `${s.stop_loss_price:,.2f}` · **Target:** `${s.take_profit_price:,.2f}` · **Guardrail:** `{s.guardrail_status}`"
-                f"{earn_line}\n"
-                f"*{s.what_it_is[:130]}*\n"
-                f"[Yahoo Finance]({links['yahoo']}) · [Google Finance]({links['google']}) · [TradingView]({links['tradingview']})"
+            goal_pct = ((s.take_profit_price / s.current_price) - 1.0) * 100.0 if s.current_price > 0 else 0.0
+            stop_pct = ((s.stop_loss_price / s.current_price) - 1.0) * 100.0 if s.current_price > 0 else 0.0
+            rec_rows.append(
+                [
+                    act_labels.get(s.action, s.action),
+                    s.ticker,
+                    f"{sign}${abs(s.suggested_dollars):,.0f}",
+                    f"${s.current_price:,.2f}",
+                    f"${s.take_profit_price:,.2f} ({goal_pct:+.1f}%)",
+                    f"${s.stop_loss_price:,.2f} ({stop_pct:+.1f}%)",
+                    f"{s.confluence_score:.0f}/100",
+                ]
             )
-            fields.append(
-                {
-                    "name": f"{icon} {s.action} {s.ticker} ({s.name})",
-                    "value": val[:1020],
-                    "inline": False,
-                }
-            )
+            link_bits.append(f"[{s.ticker}]({links['yahoo']})")
+
+        rec_tbl = format_discord_table(
+            ["Action", "Ticker", "Order $", "Price", "Profit Goal", "Safety Stop", "Score"],
+            rec_rows,
+            alignments=["l", "l", "r", "r", "r", "r", "r"],
+            max_col_width=18,
+            max_width=92,
+        )
+        guide = format_column_guide(
+            [
+                ("Action", "OPEN (new buy), ADD (buy more), TRIM (sell part), CLOSE (sell all) — ideas until filled"),
+                ("Profit Goal", "target sell price & % upside"),
+                ("Safety Stop", "auto-sell price & % risk cap"),
+                ("Score", "AI conviction /100"),
+            ]
+        )
+        links_line = "🔗 **Charts:** " + " · ".join(link_bits)
+        content_parts.extend([rec_tbl, guide])
+        fields.append(
+            {
+                "name": f"🔗 Quick Links ({len(actionable)} Ideas)",
+                "value": _trim_embed_text(links_line, 1020),
+                "inline": False,
+            }
+        )
 
     if fills:
-        fill_lines = [
-            f"• **{f.get('side')} {f.get('ticker')}** — `${float(f.get('notional', 0)):,.2f}` @ `${float(f.get('price', 0)):,.2f}` (fee `${float(f.get('fee', 0)):.2f}`)"
+        fill_rows = [
+            [
+                "OPENED (BUY)" if str(f.get("side", "")).upper() == "BUY" else "CLOSED (SELL)",
+                str(f.get("ticker", "")),
+                f"${float(f.get('notional', 0)):,.2f}",
+                f"${float(f.get('price', 0)):,.2f}",
+                f"${float(f.get('fee', 0)):.2f}",
+            ]
             for f in fills[:8]
         ]
+        fill_tbl = format_discord_table(
+            ["Status", "Ticker", "Amount", "Price", "Fee"],
+            fill_rows,
+            alignments=["l", "l", "r", "r", "r"],
+            max_col_width=16,
+            max_width=92,
+        )
+        content_parts.extend(
+            [
+                "**✅ Paper Orders Executed (Opened / Closed):**",
+                fill_tbl,
+                format_column_guide([("Status", "OPENED = bought, CLOSED = sold"), ("Amount", "total $ traded"), ("Price", "fill price")]),
+            ]
+        )
         fields.append(
             {
                 "name": "✅ Paper Orders Executed",
-                "value": "\n".join(fill_lines)[:1020],
+                "value": f"{len(fills)} paper order(s) filled — see full-width table above.",
                 "inline": False,
             }
         )
 
     return {
         "username": "Sentinel AI · Trade Desk",
+        "content": "\n".join(content_parts),
         "embeds": [
             {
                 "title": f"Sentinel AI Market Recommendations · {mode_label}",
@@ -249,12 +460,26 @@ def send_alert_message(
 
     if hook:
         if "discord.com" in hook or "discordapp.com" in hook:
-            payload = discord_payload if discord_payload is not None else {"username": "Sentinel AI", "content": text}
+            payload = dict(discord_payload) if discord_payload is not None else {"username": "Sentinel AI", "content": text}
+            raw_content = str(payload.get("content") or "")
+            if len(raw_content) > 1950:
+                chunks = split_discord_content(raw_content, limit=1950)
+                embeds = payload.get("embeds")
+                username = payload.get("username", "Sentinel AI")
+                for idx, chunk in enumerate(chunks):
+                    part: dict[str, Any] = {"username": username, "content": chunk}
+                    if idx == len(chunks) - 1 and embeds:
+                        part["embeds"] = embeds
+                    resp = requests.post(hook, json=part, timeout=10)
+                    resp.raise_for_status()
+            else:
+                resp = requests.post(hook, json=payload, timeout=10)
+                resp.raise_for_status()
         else:
             payload = {"text": text}
-        resp = requests.post(hook, json=payload, timeout=10)
-        resp.raise_for_status()
-        statuses.append("Discord embed delivered" if ("discord" in hook and discord_payload) else "Webhook delivered")
+            resp = requests.post(hook, json=payload, timeout=10)
+            resp.raise_for_status()
+        statuses.append("Discord delivered" if ("discord" in hook and discord_payload) else "Webhook delivered")
 
     if tg_token and tg_chat:
         url = f"https://api.telegram.org/bot{tg_token}/sendMessage"
@@ -281,10 +506,22 @@ def send_discord_files(
     if not hook:
         return "No Discord webhook configured"
     paths = [Path(f) for f in (files or []) if Path(f).exists()][:10]
+    raw_content = str(payload.get("content") or "")
+    if len(raw_content) > 1950:
+        chunks = split_discord_content(raw_content, limit=1950)
+        username = payload.get("username", "Sentinel AI")
+        for chunk in chunks[:-1]:
+            r_pre = requests.post(hook, json={"username": username, "content": chunk}, timeout=15)
+            r_pre.raise_for_status()
+        final_payload = dict(payload)
+        final_payload["content"] = chunks[-1]
+    else:
+        final_payload = payload
+
     handles = [fp.open("rb") for fp in paths]
     try:
         multipart = {f"files[{i}]": (fp.name, fh, "image/png") for i, (fp, fh) in enumerate(zip(paths, handles))}
-        resp = requests.post(hook, data={"payload_json": json.dumps(payload)}, files=multipart or None, timeout=60)
+        resp = requests.post(hook, data={"payload_json": json.dumps(final_payload)}, files=multipart or None, timeout=60)
         resp.raise_for_status()
     finally:
         for fh in handles:

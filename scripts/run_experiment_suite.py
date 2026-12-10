@@ -40,7 +40,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.trading.alerts import send_discord_files  # noqa: E402
+from src.trading.alerts import (  # noqa: E402
+    _trim_embed_text,
+    format_column_guide,
+    format_discord_table,
+    send_discord_files,
+)
 
 OUTPUTS = ROOT / "outputs"
 FOOTER = {"text": "TimesFM Experiment Suite · paper research only, not financial advice"}
@@ -130,9 +135,15 @@ def _build_forecaster():
 
 def _merge_plan_payloads(payloads: list[dict], username: str, intro: str) -> dict:
     embeds: list[dict] = []
+    contents: list[str] = [intro]
     for p in payloads:
         embeds.extend(p.get("embeds", []))
-    return {"username": username, "content": intro, "embeds": embeds[:10]}
+        if p.get("content"):
+            contents.append(str(p["content"]))
+    out: dict = {"username": username, "content": "\n\n".join(contents)}
+    if embeds:
+        out["embeds"] = embeds[:10]
+    return out
 
 
 # --------------------------------------------------------------------------- desk jobs (run in a child process)
@@ -208,19 +219,39 @@ def job_portfolio(sweep_dir: Path, discord: bool) -> str:
     plt.close(fig)
 
     s = res.summary
-    lines = [f"{'Portfolio':<26}{'CAGR%':>7}{'Sharpe':>8}{'MaxDD%':>8}"]
-    for _, r in s.iterrows():
-        lines.append(f"{str(r['Portfolio'])[:25]:<26}{_fmt(r.get('CAGR (%)'), '.1f'):>7}{_fmt(r.get('Sharpe')):>8}{_fmt(r.get('Max Drawdown (%)'), '.1f'):>8}")
+    p_rows = [
+        [
+            str(r["Portfolio"]),
+            f"{_fmt(r.get('CAGR (%)'), '+.1f')}%",
+            _fmt(r.get("Sharpe")),
+            f"{_fmt(r.get('Max Drawdown (%)'), '.1f')}%",
+        ]
+        for _, r in s.iterrows()
+    ]
+    p_tbl = format_discord_table(
+        ["Portfolio", "Yearly%", "Score", "WorstDip"],
+        p_rows,
+        alignments=["l", "r", "r", "r"],
+        max_col_width=24,
+    )
+    p_guide = format_column_guide(
+        [
+            ("Yearly%", "average yearly growth (CAGR)"),
+            ("Score", "Sharpe ratio (higher = smoother gain per unit risk)"),
+            ("WorstDip", "largest peak-to-bottom drop"),
+        ]
+    )
     tfm = s[s["Portfolio"].astype(str).str.contains("TimesFM")]
-    p_txt = f"Sharpe p-value vs SPY: `{_fmt(tfm.iloc[0].get('Sharpe p-value'), '.3f')}`" if not tfm.empty else ""
+    p_txt = f"\nSharpe p-value vs SPY: `{_fmt(tfm.iloc[0].get('Sharpe p-value'), '.3f')}`" if not tfm.empty else ""
     payload = {
-        "username": "TimesFM Portfolio Lab",
+        "username": "Sentinel AI · Portfolio Benchmarks",
         "embeds": [
             {
                 "title": "📊 Trade Desk Portfolio Backtest",
-                "description": (
-                    f"Tickers: `{' '.join(res.tickers)}` · {res.start_date} → {res.end_date} · strict zero-lookahead, "
-                    f"weekly rebalance, 5 bps costs.\n```\n" + "\n".join(lines) + f"\n```{p_txt}"
+                "description": _trim_embed_text(
+                    f"Tickers: `{' '.join(res.tickers)}` · {res.start_date} → {res.end_date} · zero-lookahead, weekly rebalance, 5 bps costs.\n"
+                    f"{p_tbl}\n{p_guide}{p_txt}",
+                    3950,
                 ),
                 "color": 0x6366F1,
                 "image": {"url": f"attachment://{chart.name}"},
@@ -238,22 +269,44 @@ def job_ledger(sweep_dir: Path, discord: bool) -> str:
     ledger = LivePredictionLedger()
     sc = ledger.get_scorecard()
     recent = ledger.get_all(limit=12)
-    rows = ["Ticker  H   Pred%   Status   Hit"]
+    l_rows = []
     for _, r in recent.iterrows():
-        hit = "" if pd.isna(r["direction_correct"]) else ("✓" if r["direction_correct"] else "✗")
-        rows.append(f"{str(r['ticker'])[:6]:<7}{int(r['horizon_days']):>2} {_fmt(r['pred_return_pct'], '+.2f'):>7}  {str(r['status'])[:7]:<8} {hit}")
+        hit_mark = "—" if pd.isna(r["direction_correct"]) else ("YES" if r["direction_correct"] else "NO")
+        l_rows.append(
+            [
+                str(r["ticker"]),
+                f"{int(r['horizon_days'])}d",
+                f"{_fmt(r['pred_return_pct'], '+.2f')}%",
+                str(r["status"]),
+                hit_mark,
+            ]
+        )
+    l_tbl = format_discord_table(
+        ["Ticker", "Days", "Pred%", "Status", "Right?"],
+        l_rows,
+        alignments=["l", "r", "r", "l", "l"],
+        max_col_width=10,
+    )
+    l_guide = format_column_guide(
+        [
+            ("Days", "forecast horizon"),
+            ("Pred%", "expected % move"),
+            ("Status", "PENDING or GRADED"),
+            ("Right?", "did price move in predicted direction?"),
+        ]
+    )
     hit = "Pending" if sc["hit_rate_pct"] is None else f"{sc['hit_rate_pct']}%"
     band = "Pending" if sc["band_80_pct"] is None else f"{sc['band_80_pct']}%"
     payload = {
-        "username": "TimesFM Prediction Ledger",
+        "username": "Sentinel AI · Prediction Ledger",
         "embeds": [
             {
                 "title": "🎯 Live Prediction Ledger",
-                "description": (
-                    f"**Logged:** `{sc['total']}` · **Graded:** `{sc['graded']}` · **Pending:** `{sc['pending']}`\n"
-                    f"**Direction hit rate:** `{hit}` · **Inside 80% band:** `{band}`\n"
-                    "Forecasts are logged before the outcome is known and graded when their target date passes.\n"
-                    "```\n" + "\n".join(rows) + "\n```"
+                "description": _trim_embed_text(
+                    f"**Logged:** `{sc['total']}` · **Graded:** `{sc['graded']}` · **Pending:** `{sc['pending']}` · "
+                    f"**Direction Hit:** `{hit}` · **80% Range:** `{band}`\n"
+                    f"{l_tbl}\n{l_guide}",
+                    3950,
                 ),
                 "color": 0xF59E0B,
                 "timestamp": _now(),
@@ -328,12 +381,31 @@ def summarize_run(run_dir: Path) -> dict:
 
 def post_walk_forward(spec: WalkForwardSpec, run_dir: Path, summary: dict, elapsed: float, discord: bool) -> str:
     meta = summary["meta"]
-    lines = [f"{'Ticker':<7}{'Sharpe':>7}{'B&H':>6}{'DirAcc':>8}{'IC':>7}{'MaxDD':>7}"]
-    for t in summary["per_ticker"]:
-        lines.append(
-            f"{t['ticker']:<7}{_fmt(t['sharpe']):>7}{_fmt(t['bh_sharpe']):>6}{_fmt(t['dir_acc'] * 100 if t['dir_acc'] == t['dir_acc'] else None, '.1f'):>7}%"
-            f"{_fmt(t['ic'], '+.3f'):>7}{_fmt(t['max_dd'] * 100 if t['max_dd'] == t['max_dd'] else None, '.0f'):>6}%"
-        )
+    wf_rows = [
+        [
+            t["ticker"],
+            _fmt(t["sharpe"]),
+            _fmt(t["bh_sharpe"]),
+            f"{_fmt(t['dir_acc'] * 100 if t['dir_acc'] == t['dir_acc'] else None, '.1f')}%",
+            _fmt(t["ic"], "+.3f"),
+            f"{_fmt(t['max_dd'] * 100 if t['max_dd'] == t['max_dd'] else None, '.0f')}%",
+        ]
+        for t in summary["per_ticker"]
+    ]
+    wf_tbl = format_discord_table(
+        ["Ticker", "AI Score", "Buy&Hold", "Dir%", "IC", "WorstDip"],
+        wf_rows,
+        alignments=["l", "r", "r", "r", "r", "r"],
+        max_col_width=10,
+    )
+    wf_guide = format_column_guide(
+        [
+            ("AI Score", "TimesFM Sharpe (higher = better risk-adjusted gain)"),
+            ("Buy&Hold", "just buying and holding Sharpe"),
+            ("Dir%", "% of days AI called up/down right"),
+            ("WorstDip", "largest drop from peak"),
+        ]
+    )
     dm_txt = f"`{summary['dm_better']}/{summary['dm_total']}`" if summary["dm_total"] else "`n/a`"
     plots = run_dir / "plots"
     images = [plots / "regime_comparison.png"] + [plots / f"{t['ticker']}_equity_curves.png" for t in summary["per_ticker"]]
@@ -341,14 +413,14 @@ def post_walk_forward(spec: WalkForwardSpec, run_dir: Path, summary: dict, elaps
     embeds = [
         {
             "title": f"🧪 {spec.name}: {spec.blurb}"[:250],
-            "description": (
+            "description": _trim_embed_text(
                 f"`{meta['target_type']}` · `{meta['window_mode']}` window · ctx `{meta['context_length']}` · h=`{meta['horizon']}` · "
                 f"`{meta['strategy_mode']}` · `{meta['transaction_cost_bps']}` bps · {elapsed / 60:.1f} min\n"
-                "```\n" + "\n".join(lines) + "\n```"
-                f"**TimesFM beats buy & hold (Sharpe):** `{summary['beats_bh']}/{summary['n_tickers']}` · "
-                f"**Diebold-Mariano wins vs baselines (p<0.05):** {dm_txt}\n"
-                f"Run folder: `outputs/{run_dir.name}`"
-            )[:4000],
+                f"{wf_tbl}\n{wf_guide}\n"
+                f"**Beats Buy & Hold:** `{summary['beats_bh']}/{summary['n_tickers']}` · "
+                f"**Stat. Wins vs Baselines:** {dm_txt} · Folder: `outputs/{run_dir.name}`",
+                3950,
+            ),
             "color": 0x10B981 if summary["beats_bh"] * 2 > summary["n_tickers"] else 0x38BDF8,
             "timestamp": _now(),
             "footer": FOOTER,
@@ -383,25 +455,43 @@ def post_leaderboard(sweep_id: str, rows: list[dict], failures: list[str], elaps
     df = df.sort_values("avg_sharpe", ascending=False).reset_index(drop=True)
     df.to_csv(sweep_dir / "leaderboard.csv", index=False)
     medals = ["🥇", "🥈", "🥉"]
-    lines = [f"{'#':<3}{'Run':<18}{'Sharpe':>7}{'B&H':>6}{'Dir%':>6}{'Beat':>6}{'DM':>7}"]
-    for i, r in df.iterrows():
-        lines.append(
-            f"{i + 1:<3}{r['run'][:17]:<18}{_fmt(r['avg_sharpe']):>7}{_fmt(r['avg_bh_sharpe']):>6}"
-            f"{_fmt(r['avg_dir_acc'] * 100, '.1f'):>6}{r['beats_bh']:>6}{r['dm_wins']:>7}"
-        )
+    lb_rows = [
+        [
+            f"#{i + 1}",
+            str(r["run"]),
+            _fmt(r["avg_sharpe"]),
+            _fmt(r["avg_bh_sharpe"]),
+            f"{_fmt(r['avg_dir_acc'] * 100, '.1f')}%",
+            str(r["beats_bh"]),
+            str(r["dm_wins"]),
+        ]
+        for i, r in df.iterrows()
+    ]
+    lb_tbl = format_discord_table(
+        ["#", "Run", "AI", "B&H", "Dir%", "Beat", "Wins"],
+        lb_rows,
+        alignments=["r", "l", "r", "r", "r", "r", "r"],
+        max_col_width=17,
+    )
+    lb_guide = format_column_guide(
+        [
+            ("AI / B&H", "average Sharpe of AI strategy vs buy & hold"),
+            ("Dir%", "% of days called right"),
+            ("Beat", "tickers beating buy & hold"),
+            ("Wins", "statistically significant wins vs baselines"),
+        ]
+    )
     podium = " · ".join(f"{medals[i]} **{df.loc[i, 'run']}** (`{_fmt(df.loc[i, 'avg_sharpe'])}`)" for i in range(min(3, len(df))))
     fail_txt = f"\n⚠️ Failed: {', '.join(failures)}" if failures else ""
     payload = {
-        "username": "TimesFM Leaderboard",
+        "username": "Sentinel AI · Leaderboard",
         "embeds": [
             {
                 "title": f"🏆 Experiment Leaderboard · sweep {sweep_id}",
-                "description": (
-                    f"{podium}\n```\n" + "\n".join(lines) + "\n```"
-                    "Sharpe/B&H = average annualised Sharpe of the TimesFM strategy vs buy & hold across the run's tickers. "
-                    "Beat = tickers where TimesFM's Sharpe beat buy & hold. DM = Diebold-Mariano pinball-loss wins vs baselines (p<0.05). "
-                    f"Total wall time {elapsed / 60:.1f} min.{fail_txt}"
-                )[:4000],
+                "description": _trim_embed_text(
+                    f"{podium}\n{lb_tbl}\n{lb_guide}\nTotal wall time {elapsed / 60:.1f} min.{fail_txt}",
+                    3950,
+                ),
                 "color": 0xEAB308,
                 "timestamp": _now(),
                 "footer": FOOTER,

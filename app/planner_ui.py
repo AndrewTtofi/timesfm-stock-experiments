@@ -12,7 +12,13 @@ from app.analytics import asset_links
 from app.charts import compare_scenarios_chart, scenario_fan_chart
 from src.evaluation.prediction_ledger import LivePredictionLedger
 from src.models.timesfm_2p5 import TimesFM2p5Forecaster
-from src.trading.alerts import send_alert_message
+from src.trading.alerts import (
+    _trim_embed_text,
+    fmt_signed_usd,
+    format_column_guide,
+    format_discord_table,
+    send_alert_message,
+)
 from src.trading.derivatives_paper import DerivativesPaperJournal
 from src.trading.experiments_log import ExperimentsLog
 from src.trading.derivatives_planner import (
@@ -141,128 +147,189 @@ def _hydrate_planner_session() -> None:
 # =============================================================================
 def _plan_discord_payload(plan: RecommendedPlan, inputs: PlannerInputs) -> dict[str, object]:
     sc = plan.scenario
-    fields = [
-        {
-            "name": "Plan Summary",
-            "value": (
-                f"**Starting:** `${inputs.amount:,.0f}` · **Monthly Add:** `${inputs.monthly_contribution:,.0f}` · "
-                f"**Horizon:** `{sc.horizon_days} trading days`\n"
-                f"**Median Projected:** `${sc.expected_final:,.0f}` · **Downside (10%):** `${sc.downside_10_final:,.0f}` · "
-                f"**Upside (90%):** `${sc.upside_90_final:,.0f}`\n"
-                f"**Prob. of Profit:** `{sc.prob_profit:.0f}%` · **1-in-10 Worst Dip:** `{sc.worst_10_drawdown_pct:.1f}%`"
-            ),
-            "inline": False,
-        }
-    ]
-    for h in plan.holdings:
+    med_diff = sc.expected_final - inputs.amount
+    med_pct = (med_diff / inputs.amount * 100.0) if inputs.amount > 0 else 0.0
+    dn_diff = sc.downside_10_final - inputs.amount
+    up_diff = sc.upside_90_final - inputs.amount
+    sum_tbl = format_discord_table(
+        ["Metric", "Value", "Plain English"],
+        [
+            ["Starting Cash", f"${inputs.amount:,.0f}", f"+${inputs.monthly_contribution:,.0f}/mo · {sc.horizon_days} trading days"],
+            ["Median Goal", f"${sc.expected_final:,.0f}", f"Expected {fmt_signed_usd(med_diff, 0)} ({med_pct:+.1f}%)"],
+            ["Bad Case (10%)", f"${sc.downside_10_final:,.0f}", f"Could be {fmt_signed_usd(dn_diff, 0)} if market dips"],
+            ["Good Case (90%)", f"${sc.upside_90_final:,.0f}", f"Could be {fmt_signed_usd(up_diff, 0)} in strong market"],
+            ["Profit Chance", f"{sc.prob_profit:.0f}%", f"1-in-10 worst dip: {sc.worst_10_drawdown_pct:.1f}%"],
+        ],
+        alignments=["l", "r", "l"],
+        max_col_width=40,
+        max_width=92,
+    )
+    h_rows = []
+    link_bits = []
+    for h in plan.holdings[:10]:
         links = asset_links(h.ticker)
-        fields.append(
-            {
-                "name": f"{h.ticker} ({h.name}) — {h.weight_pct:.0f}% (${h.dollars:,.0f})",
-                "value": (
-                    f"**Role:** {h.role} · **Shares:** `{h.shares:.4f}` @ `${h.current_price:,.2f}`\n"
-                    f"**Trend:** {h.trend} · **Stop:** `${h.stop_loss:,.2f}` · **Target:** `${h.target_price:,.2f}`\n"
-                    f"[Yahoo Finance]({links['yahoo']}) · [TradingView]({links['tradingview']})"
-                ),
-                "inline": False,
-            }
+        goal_pct = ((h.target_price / h.current_price) - 1.0) * 100.0 if h.current_price > 0 else 0.0
+        stop_pct = ((h.stop_loss / h.current_price) - 1.0) * 100.0 if h.current_price > 0 else 0.0
+        h_rows.append(
+            [
+                h.ticker,
+                f"{h.weight_pct:.0f}%",
+                f"${h.dollars:,.0f}",
+                f"${h.current_price:,.2f}",
+                f"${h.stop_loss:,.2f} ({stop_pct:+.1f}%)",
+                f"${h.target_price:,.2f} ({goal_pct:+.1f}%)",
+            ]
         )
+        link_bits.append(f"[{h.ticker}](<{links['yahoo']}>)")
+    h_tbl = format_discord_table(
+        ["Ticker", "Weight", "Amount", "Price", "Safety Stop", "Profit Goal"],
+        h_rows,
+        alignments=["l", "r", "r", "r", "r", "r"],
+        max_col_width=20,
+        max_width=92,
+    )
+    h_guide = format_column_guide(
+        [
+            ("Weight", "% of budget"),
+            ("Amount", "dollars to invest"),
+            ("Safety Stop", "auto-sell price & % risk cap"),
+            ("Profit Goal", "target price & % upside"),
+        ]
+    )
     return {
         "username": "Sentinel AI · Planner",
-        "embeds": [
-            {
-                "title": f"Recommended Stock/ETF Plan: {plan.title} (${inputs.amount:,.0f})",
-                "description": f"{plan.why_this_plan}\n*(Educational research powered by Google TimesFM 2.5 — not financial advice.)*",
-                "color": 0x10B981,
-                "fields": fields[:25],
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            }
-        ],
+        "content": (
+            f"### 🧭 Stock/ETF Plan: {plan.title} (${inputs.amount:,.0f})\n"
+            f"{plan.why_this_plan}\n"
+            f"{sum_tbl}\n"
+            f"**📋 Holdings Breakdown ({len(plan.holdings)}):**\n"
+            f"{h_tbl}\n{h_guide}\n"
+            f"🔗 " + " · ".join(link_bits)
+        ),
     }
 
 
 def _options_discord_payload(plan: RecommendedOptionsPlan) -> dict[str, object]:
-    mp_str = "Unlimited" if plan.total_max_profit is None else f"${plan.total_max_profit:,.0f}"
-    fields = [
-        {
-            "name": "Options Plan Summary",
-            "value": (
-                f"**Budget:** `${plan.budget:,.0f}` · **Capital Deployed:** `${plan.capital_deployed:,.0f}` · "
-                f"**Cash Safe:** `${plan.cash_reserve:,.0f}`\n"
-                f"**Max Profit:** `{mp_str}` · **Defined Max Loss:** `${plan.total_max_loss:,.0f}` · "
-                f"**Avg Prob. Profit:** `{plan.avg_prob_profit:.0f}%`"
-            ),
-            "inline": False,
-        }
-    ]
-    for t in plan.trades:
+    mp_str = "Unlimited" if plan.total_max_profit is None else f"+${plan.total_max_profit:,.0f}"
+    mp_pct = (
+        f" (+{plan.total_max_profit / plan.budget * 100.0:.1f}%)"
+        if (plan.total_max_profit is not None and plan.budget > 0)
+        else ""
+    )
+    ml_pct = f" (-{plan.total_max_loss / plan.budget * 100.0:.1f}%)" if plan.budget > 0 else ""
+    sum_tbl = format_discord_table(
+        ["Metric", "Value", "Plain English"],
+        [
+            ["Budget", f"${plan.budget:,.0f}", f"Used ${plan.capital_deployed:,.0f} · Safe cash ${plan.cash_reserve:,.0f}"],
+            ["Max Profit", f"{mp_str}{mp_pct}", "Most this plan can make at expiration"],
+            ["Max Loss", f"-${plan.total_max_loss:,.0f}{ml_pct}", "Hard cap on worst-case loss"],
+            ["Win Chance", f"{plan.avg_prob_profit:.0f}%", "Average probability of finishing in profit"],
+        ],
+        alignments=["l", "r", "l"],
+        max_col_width=42,
+        max_width=92,
+    )
+    t_rows = []
+    link_bits = []
+    for t in plan.trades[:8]:
         links = asset_links(t.ticker)
-        t_mp = "Unlimited" if t.max_profit is None else f"${t.max_profit:,.0f}"
-        fields.append(
-            {
-                "name": f"{t.ticker} · {t.strategy} ({t.contracts}× · Exp {t.expiration})",
-                "value": (
-                    f"**Legs:** {t.legs_summary}\n"
-                    f"**Capital:** `${t.capital_required:,.0f}` · **Max Gain:** `{t_mp}` · **Max Loss:** `${t.max_loss:,.0f}` · **Prob:** `{t.prob_profit_pct:.0f}%`\n"
-                    f"**Rule:** {t.management_rule}\n"
-                    f"[Yahoo Finance]({links['yahoo']}) · [TradingView]({links['tradingview']})"
-                ),
-                "inline": False,
-            }
+        t_mp = "Unlimited" if t.max_profit is None else f"+${t.max_profit:,.0f}"
+        t_rows.append(
+            [
+                t.ticker,
+                t.strategy[:22],
+                t.expiration,
+                f"${t.capital_required:,.0f}",
+                t_mp,
+                f"-${t.max_loss:,.0f}",
+                f"{t.prob_profit_pct:.0f}%",
+            ]
         )
+        link_bits.append(f"[{t.ticker}](<{links['yahoo']}>)")
+    t_tbl = format_discord_table(
+        ["Ticker", "Strategy", "Expires", "Cost", "Max Gain", "Max Loss", "Win%"],
+        t_rows,
+        alignments=["l", "l", "l", "r", "r", "r", "r"],
+        max_col_width=22,
+        max_width=92,
+    )
+    t_guide = format_column_guide(
+        [
+            ("Cost", "capital locked up"),
+            ("Max Gain", "best-case profit $"),
+            ("Max Loss", "worst-case loss $"),
+            ("Win%", "chance of profit"),
+        ]
+    )
     return {
         "username": "Sentinel AI · Options",
-        "embeds": [
-            {
-                "title": f"Options Plan: {plan.title} (${plan.budget:,.0f})",
-                "description": f"{plan.why_this_plan}\n*(Educational research powered by Google TimesFM 2.5 — not financial advice.)*",
-                "color": 0x38BDF8,
-                "fields": fields[:25],
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            }
-        ],
+        "content": (
+            f"### 📈 Options Plan: {plan.title} (${plan.budget:,.0f})\n"
+            f"{plan.why_this_plan}\n"
+            f"{sum_tbl}\n"
+            f"**📋 Defined-Risk Trades ({len(plan.trades)}):**\n"
+            f"{t_tbl}\n{t_guide}\n"
+            f"🔗 " + " · ".join(link_bits)
+        ),
     }
 
 
 def _futures_discord_payload(plan: RecommendedFuturesPlan) -> dict[str, object]:
-    fields = [
-        {
-            "name": "Futures Plan Summary",
-            "value": (
-                f"**Budget:** `${plan.budget:,.0f}` · **Margin/Capital Used:** `${plan.total_margin_used:,.0f}` · "
-                f"**Free Buffer:** `${plan.free_cash_buffer:,.0f}`\n"
-                f"**Notional:** `${plan.total_notional:,.0f}` (`{plan.effective_leverage:.2f}x`) · "
-                f"**Risk to Stops:** `-${plan.total_risk_to_stops:,.0f}` · **Target Gain:** `+${plan.total_target_gain:,.0f}`"
-            ),
-            "inline": False,
-        }
-    ]
-    for p in plan.positions:
+    gain_pct = (plan.total_target_gain / plan.budget * 100.0) if plan.budget > 0 else 0.0
+    risk_pct = (plan.total_risk_to_stops / plan.budget * 100.0) if plan.budget > 0 else 0.0
+    sum_tbl = format_discord_table(
+        ["Metric", "Value", "Plain English"],
+        [
+            ["Budget", f"${plan.budget:,.0f}", f"Margin ${plan.total_margin_used:,.0f} · Free cash ${plan.free_cash_buffer:,.0f}"],
+            ["Notional Size", f"${plan.total_notional:,.0f}", f"Effective leverage {plan.effective_leverage:.2f}x"],
+            ["Target Gain", f"+${plan.total_target_gain:,.0f} (+{gain_pct:.1f}%)", "If all profit targets hit"],
+            ["Risk to Stops", f"-${plan.total_risk_to_stops:,.0f} (-{risk_pct:.1f}%)", "Max planned loss if stops hit"],
+        ],
+        alignments=["l", "r", "l"],
+        max_col_width=42,
+        max_width=92,
+    )
+    p_rows = []
+    link_bits = []
+    for p in plan.positions[:8]:
         links = asset_links(p.root_symbol)
-        qty_lbl = f"{p.contracts:.4f} sh" if "Proxy" in p.mode else f"{int(p.contracts)}×"
-        fields.append(
-            {
-                "name": f"{p.side} {p.trade_symbol} ({p.mode}) — {qty_lbl}",
-                "value": (
-                    f"**Entry:** `${p.entry_price:,.2f}` · **Stop:** `${p.stop_price:,.2f}` (`-${p.dollar_risk_to_stop:,.0f}`) · "
-                    f"**Target:** `${p.target_price:,.2f}` (`+${p.dollar_gain_to_target:,.0f}`)\n"
-                    f"**Rule:** {p.management_rule}\n"
-                    f"[Yahoo Finance]({links['yahoo']}) · [TradingView]({links['tradingview']})"
-                ),
-                "inline": False,
-            }
+        qty_lbl = f"{p.contracts:.2f} sh" if "Proxy" in p.mode else f"{int(p.contracts)}x"
+        p_rows.append(
+            [
+                p.side,
+                p.trade_symbol,
+                qty_lbl,
+                f"${p.entry_price:,.2f}",
+                f"${p.stop_price:,.2f} (-${p.dollar_risk_to_stop:,.0f})",
+                f"${p.target_price:,.2f} (+${p.dollar_gain_to_target:,.0f})",
+            ]
         )
+        link_bits.append(f"[{p.trade_symbol}](<{links['yahoo']}>)")
+    p_tbl = format_discord_table(
+        ["Side", "Symbol", "Qty", "Entry", "Safety Stop", "Profit Goal"],
+        p_rows,
+        alignments=["l", "l", "r", "r", "r", "r"],
+        max_col_width=22,
+        max_width=92,
+    )
+    p_guide = format_column_guide(
+        [
+            ("Side", "LONG (bet up) / SHORT (bet down)"),
+            ("Qty", "contracts or proxy shares"),
+            ("Safety Stop", "stop price & loss if triggered"),
+            ("Profit Goal", "target price & profit if hit"),
+        ]
+    )
     return {
         "username": "Sentinel AI · Futures",
-        "embeds": [
-            {
-                "title": f"Futures Plan: {plan.title} (${plan.budget:,.0f})",
-                "description": f"{plan.margin_safety_note}\n*(Educational research powered by Google TimesFM 2.5 — not financial advice.)*",
-                "color": 0xF59E0B,
-                "fields": fields[:25],
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            }
-        ],
+        "content": (
+            f"### 🛢️ Futures Plan: {plan.title} (${plan.budget:,.0f})\n"
+            f"{plan.margin_safety_note}\n"
+            f"{sum_tbl}\n"
+            f"**📋 Futures Positions ({len(plan.positions)}):**\n"
+            f"{p_tbl}\n{p_guide}\n"
+            f"🔗 " + " · ".join(link_bits)
+        ),
     }
 
 
