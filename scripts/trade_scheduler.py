@@ -27,6 +27,7 @@ from src.trading.autopilot_engine import (
     send_daily_discord_briefing,
 )
 from src.trading.autopilot_state import AutopilotStore, load_autopilot_config
+from src.trading.incident_tracker import IncidentTracker
 from src.trading.parallel_challenges import dispatch_all_parallel_challenges_to_discord
 
 NY_TZ = ZoneInfo("America/New_York")
@@ -59,6 +60,7 @@ def main() -> None:
     print("[autopilot-daemon] Loading TimesFM 2.5 on GPU...", flush=True)
     forecaster = _build_forecaster()
     store = AutopilotStore()
+    tracker = IncidentTracker()
     store.log_event("DAEMON", "Background 24/5 Autopilot Scheduler started inside Docker.", severity="INFO")
 
     last_morning_date = ""
@@ -78,10 +80,21 @@ def main() -> None:
                 and last_morning_date != today_ny
                 and (now_ny.hour == 9 and now_ny.minute >= 20)
             ):
-                send_daily_discord_briefing("Morning Market & Autopilot Game Plan", cfg=cfg)
-                dispatch_all_parallel_challenges_to_discord("Morning Parallel Challenges Update")
-                last_morning_date = today_ny
-                store.log_event("BRIEFING", "Sent Morning Discord Briefing + All Parallel Channel Updates.", severity="INFO")
+                try:
+                    send_daily_discord_briefing("Morning Market & Autopilot Game Plan", cfg=cfg)
+                    dispatch_all_parallel_challenges_to_discord("Morning Parallel Challenges Update")
+                    last_morning_date = today_ny
+                    store.log_event("BRIEFING", "Sent Morning Discord Briefing + All Parallel Channel Updates.", severity="INFO")
+                except Exception as b_exc:
+                    inc = tracker.capture(
+                        "briefing",
+                        b_exc,
+                        severity="ERROR",
+                        context={"briefing": "morning", "date_ny": today_ny},
+                        include_traceback=True,
+                        send_discord=cfg.send_discord_alerts,
+                    )
+                    store.log_event("ERROR", f"Morning briefing error (#INC-{inc.id}): {b_exc}", severity="ERROR")
 
             # 2. Evening Recap around 16:10 ET (weekdays)
             if (
@@ -90,10 +103,21 @@ def main() -> None:
                 and last_evening_date != today_ny
                 and (now_ny.hour == 16 and now_ny.minute >= 10)
             ):
-                send_daily_discord_briefing("End-of-Day Paper P&L & Ledger Recap", cfg=cfg)
-                dispatch_all_parallel_challenges_to_discord("End-of-Day Parallel Challenges Recap")
-                last_evening_date = today_ny
-                store.log_event("BRIEFING", "Sent Evening Discord Recap + All Parallel Channel Updates.", severity="INFO")
+                try:
+                    send_daily_discord_briefing("End-of-Day Paper P&L & Ledger Recap", cfg=cfg)
+                    dispatch_all_parallel_challenges_to_discord("End-of-Day Parallel Challenges Recap")
+                    last_evening_date = today_ny
+                    store.log_event("BRIEFING", "Sent Evening Discord Recap + All Parallel Channel Updates.", severity="INFO")
+                except Exception as b_exc:
+                    inc = tracker.capture(
+                        "briefing",
+                        b_exc,
+                        severity="ERROR",
+                        context={"briefing": "evening", "date_ny": today_ny},
+                        include_traceback=True,
+                        send_discord=cfg.send_discord_alerts,
+                    )
+                    store.log_event("ERROR", f"Evening briefing error (#INC-{inc.id}): {b_exc}", severity="ERROR")
 
             # 3. Core Autopilot Monitoring, Shield & Signal Cycle
             res = run_autopilot_cycle(forecaster=forecaster, cfg=cfg, store=store)
@@ -106,7 +130,15 @@ def main() -> None:
                 flush=True,
             )
         except Exception as exc:
-            err_msg = f"Daemon cycle error: {exc}"
+            inc = tracker.capture(
+                "scheduler_daemon",
+                exc,
+                severity="CRITICAL",
+                context={"mode": cfg.mode, "account_mode": cfg.account_mode},
+                include_traceback=True,
+                send_discord=cfg.send_discord_alerts,
+            )
+            err_msg = f"Daemon cycle error (#INC-{inc.id}): {exc}"
             print(f"[autopilot-daemon] ERROR: {err_msg}", flush=True)
             store.log_event("ERROR", err_msg, severity="ERROR")
 

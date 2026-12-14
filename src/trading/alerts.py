@@ -26,6 +26,7 @@ ALERT_CHANNELS: dict[str, str] = {
     "leaderboard": "#model-leaderboard: experiment sweep rankings",
     "backtests": "#backtest-results: walk-forward experiment runs",
     "portfolio": "#portfolio-benchmarks: Trade Desk portfolio backtests",
+    "system_bugs": "#system-bugs: captured runtime bugs & error incidents (optional; falls back to #market-alerts)",
 }
 
 

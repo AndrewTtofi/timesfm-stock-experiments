@@ -34,6 +34,7 @@ from src.trading.broker_bridge import (
     save_broker_keys,
 )
 from src.trading.challenge import compute_live_challenge_status
+from src.trading.incident_tracker import IncidentTracker, format_incident_report_for_ai
 from src.trading.market_shields import (
     evaluate_macro_calendar_shield,
     evaluate_model_drift_guard,
@@ -61,6 +62,7 @@ def render_autopilot_tab(
 
     cfg = load_autopilot_config()
     store = AutopilotStore()
+    tracker = IncidentTracker()
 
     # Compact Active Challenge Banner
     ch = compute_live_challenge_status()
@@ -72,6 +74,19 @@ def render_autopilot_tab(
         '</div>',
         unsafe_allow_html=True,
     )
+
+    # --- Open Bug / Incident Alert Banner (so errors never go unnoticed!) ---
+    sys_health = tracker.get_health_summary(hours=24)
+    if sys_health["open_count"] > 0:
+        msg_banner = (
+            f"🐛 **System Health — {sys_health['open_count']} Open Bug(s) Captured** "
+            f"({sys_health['open_occurrences']} total hit(s) · Latest: *{sys_health['latest_title']}*). "
+            "Scroll to **Section 6 · System Health & Bug Tracker** below to inspect or copy a bug report for AI."
+        )
+        if sys_health["critical_open_count"] > 0:
+            st.error(msg_banner)
+        else:
+            st.warning(msg_banner)
 
     # --- Emergency Kill-Switch Banner if Tripped ---
     if cfg.kill_switch_active:
@@ -637,15 +652,90 @@ def render_autopilot_tab(
                 except Exception as exc:
                     st.error(f"Connection test failed: {exc}")
 
-    # --- Section 6: Permanent Autopilot Activity & Audit Log ---
+    # --- Section 6: System Health & Captured Bugs Tracker ---
     st.divider()
     section_title_fn(
-        "6. Live Autopilot Activity & Audit Trail",
+        "6. System Health & Captured Bugs Tracker",
+        "Automatically captures broker rejections, scheduler crashes, and sync errors with full details (never truncated), deduplicates repeats, saves them to data/incidents.jsonl, and gives you a 1-click Copy Bug Report for AI.",
+    )
+    h1, h2, h3, h4 = st.columns(4)
+    h1.metric("System Status", sys_health["status"])
+    h2.metric("Open Bugs", f"{sys_health['open_count']}")
+    h3.metric("Open Repeat Hits", f"{sys_health['open_occurrences']}")
+    h4.metric("Incidents (24h)", f"{sys_health['recent_count']}")
+
+    bf1, bf2 = st.columns([2.2, 1.0])
+    bug_filter = bf1.radio(
+        "Show Bugs",
+        ["Open Only", "All (Open & Resolved)"],
+        horizontal=True,
+        key="ap_bug_filter",
+    )
+    if sys_health["open_count"] > 0 and bf2.button("✓ Mark All Open Resolved", use_container_width=True, key="ap_resolve_all_bugs"):
+        n_res = tracker.resolve_all_open("Bulk marked resolved from Dashboard")
+        st.success(f"Marked {n_res} open incident(s) as resolved.")
+        st.rerun()
+
+    inc_df = tracker.list_incidents(status="OPEN" if bug_filter == "Open Only" else None, limit=50)
+    if inc_df.empty:
+        if bug_filter == "Open Only":
+            st.success(
+                "✅ **All systems healthy — 0 open bugs captured.** Any future broker rejection, scheduler exception, "
+                "or sync failure will appear here automatically (and save to `data/incidents.jsonl`)."
+            )
+        else:
+            st.caption("No bugs or incidents have been recorded yet.")
+    else:
+        for _, irow in inc_df.iterrows():
+            rd = irow.to_dict()
+            iid = int(rd["id"])
+            sev_s = str(rd["severity"]).upper()
+            st_s = str(rd["status"]).upper()
+            b_col = "#EF4444" if sev_s == "CRITICAL" else ("#F59E0B" if sev_s == "ERROR" else "#38BDF8")
+            if st_s == "RESOLVED":
+                b_col = "#10B981"
+            sym_tag = f" · {html.escape(str(rd['ticker']))}" if rd.get("ticker") else ""
+            ic_l, ic_r = st.columns([4.2, 1.0])
+            with ic_l:
+                st.markdown(
+                    f'<div class="exec-card" style="border-left-color:{b_col}; padding:10px 14px; margin-bottom:8px;">'
+                    '<div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; margin-bottom:4px;">'
+                    f'<span>{_badge(f"#INC-{iid} · {sev_s} · {st_s}", b_col)} <b>{html.escape(str(rd["title"]))}</b></span>'
+                    f'<span style="font-size:0.78rem; color:#94A3B8;">{html.escape(str(rd["component"]))}{sym_tag} · Seen <b>{int(rd["occurrences"])}×</b> · Last: {html.escape(str(rd["last_seen"])[:19].replace("T", " "))} UTC</span>'
+                    '</div>'
+                    f'<div style="font-size:0.84rem; color:#E2E8F0; margin-bottom:4px;"><b>Plain English:</b> {html.escape(str(rd["plain_english"]))}</div>'
+                    f'<div style="font-size:0.78rem; color:#FCA5A5; font-family:monospace; word-break:break-word;">{html.escape(str(rd["detail"])[:320])}</div>'
+                    '</div>',
+                    unsafe_allow_html=True,
+                )
+                with st.expander(f"📋 Copy Bug Report for AI / Full Details (#INC-{iid})"):
+                    st.code(format_incident_report_for_ai(rd), language="markdown")
+            with ic_r:
+                st.write("")
+                if st_s == "OPEN":
+                    if st.button("✓ Resolve", use_container_width=True, key=f"ap_res_inc_{iid}"):
+                        tracker.resolve_incident(iid, "Marked resolved in Dashboard")
+                        st.rerun()
+                else:
+                    st.caption(f"Resolved: {str(rd.get('resolved_at') or '')[:10]}")
+
+    # --- Section 7: Permanent Autopilot Activity & Audit Log ---
+    st.divider()
+    section_title_fn(
+        "7. Live Autopilot Activity & Audit Trail",
         "Permanent SQLite log of every scheduled scan, trailing-stop ratchet, OptionsANIMAL auto-exit, news block, circuit-breaker event, and trade execution.",
     )
-    ev_df = store.list_events(limit=80)
+    log_filter = st.radio(
+        "Filter Activity Log",
+        ["All Events", "Errors & Warnings Only"],
+        horizontal=True,
+        key="ap_log_filter",
+    )
+    ev_df = store.list_events(limit=200 if log_filter == "Errors & Warnings Only" else 80)
+    if not ev_df.empty and log_filter == "Errors & Warnings Only":
+        ev_df = ev_df[ev_df["severity"].isin(["WARNING", "ERROR", "CRITICAL"])]
     if ev_df.empty:
-        st.caption("No autopilot events recorded yet. Click **Run Autopilot Cycle Now (GPU)** above to record your first cycle.")
+        st.caption("No matching autopilot events recorded yet.")
     else:
         st.dataframe(
             ev_df[["id", "timestamp", "severity", "category", "message"]],

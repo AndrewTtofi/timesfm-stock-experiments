@@ -567,6 +567,11 @@ def test_autopilot_cycle_outputs_for_every_scenario(tmp_path: Path, monkeypatch)
     assert any("AUTO-EXEC ERROR BUY NVDA" in a for a in r4.actions_taken)
     assert len(discord_calls) == 1
     assert "⚠️ Autopilot Execution Error" in discord_calls[0]["payload"]["content"]
+    assert "insufficient buying power" in discord_calls[0]["payload"]["content"]
+    assert "#INC-1" in discord_calls[0]["payload"]["content"]
+    from src.trading.incident_tracker import IncidentTracker
+    inc_df = IncidentTracker(db_path=st.db_path, jsonl_path=st.db_path.with_name("incidents.jsonl")).list_incidents("OPEN")
+    assert len(inc_df) == 1 and inc_df.iloc[0]["ticker"] == "NVDA"
 
     # --- Scenario 5: CO_PILOT queues new proposal (alerts Discord), then re-scan stays quiet ---
     discord_calls.clear()
@@ -595,3 +600,173 @@ def test_autopilot_cycle_outputs_for_every_scenario(tmp_path: Path, monkeypatch)
     assert r6.proposals_queued == 10 and r6.new_proposals == 10
     assert len(discord_calls) == 1
     assert "…and 2 more" in discord_calls[0]["payload"]["content"]
+
+
+def test_alpaca_sell_prevents_fractional_overshoot_and_accidental_shorts(tmp_path: Path, monkeypatch) -> None:
+    import pytest
+    import src.trading.broker_bridge as bb
+
+    kp = tmp_path / "keys.json"
+    bb.save_broker_keys(alpaca_demo_api_key="PK_TEST", alpaca_demo_secret_key="SK_TEST", path=kp)
+
+    calls: list[tuple[str, str, dict | None, dict | None]] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int = 200, payload=None, text: str = ""):
+            self.status_code = status_code
+            self.ok = 200 <= status_code < 300
+            self._payload = payload if payload is not None else {}
+            self.text = text
+
+        def json(self):
+            return self._payload
+
+    pos_state: dict[str, tuple[int, dict]] = {}
+    open_orders_state: list[dict] = []
+
+    def _fake_get(url: str, headers=None, params=None, timeout=None):
+        calls.append(("GET", url, params, None))
+        if "/positions/" in url:
+            sym = url.rsplit("/", 1)[-1]
+            sc, body = pos_state.get(sym, (404, {}))
+            return _FakeResp(sc, body)
+        if url.endswith("/orders"):
+            return _FakeResp(200, list(open_orders_state))
+        return _FakeResp(200, {})
+
+    def _fake_delete(url: str, headers=None, params=None, timeout=None):
+        calls.append(("DELETE", url, params, None))
+        return _FakeResp(200, {"id": "close-ord-1", "symbol": url.rsplit("/", 1)[-1]})
+
+    def _fake_post(url: str, headers=None, json=None, timeout=None):
+        calls.append(("POST", url, None, json))
+        return _FakeResp(200, {"id": "trim-ord-1", "body": json})
+
+    monkeypatch.setattr(bb.requests, "get", _fake_get)
+    monkeypatch.setattr(bb.requests, "delete", _fake_delete)
+    monkeypatch.setattr(bb.requests, "post", _fake_post)
+    monkeypatch.setattr(bb.time, "sleep", lambda _s: None)
+
+    # 1. Explicit full close (close_position=True) uses atomic DELETE /positions/TLT?cancel_orders=true
+    calls.clear()
+    res1 = bb.submit_alpaca_order(
+        "TLT", "SELL", notional_dollars=9742.53, entry_price=81.87, account_mode="DEMO", keys_path=kp, close_position=True
+    )
+    assert res1["id"] == "close-ord-1"
+    assert len(calls) == 1
+    assert calls[0][0] == "DELETE" and calls[0][1].endswith("/positions/TLT") and calls[0][2] == {"cancel_orders": "true"}
+
+    # 2. Exact Dec 11 regression: notional $9742.53 / live $81.865 = 119.007 > 119 held -> auto atomic close!
+    calls.clear()
+    pos_state["TLT"] = (200, {"symbol": "TLT", "qty": "119", "current_price": "81.865"})
+    res2 = bb.submit_alpaca_order(
+        "TLT", "SELL", notional_dollars=9742.53, entry_price=81.87, account_mode="DEMO", keys_path=kp, close_position=False
+    )
+    assert res2["id"] == "close-ord-1"
+    assert any(m == "DELETE" and u.endswith("/positions/TLT") and p == {"cancel_orders": "true"} for m, u, p, _ in calls)
+    assert not any(m == "POST" for m, *_ in calls)
+
+    # 3. Partial TRIM: hold 9 shares @ $700 ($6,300), trim $3,000 -> cancels child legs and sends exact qty="4"
+    calls.clear()
+    pos_state["SPY"] = (200, {"symbol": "SPY", "qty": "9", "current_price": "700.00"})
+    open_orders_state[:] = [{"id": "child-stop-1", "symbol": "SPY", "side": "sell", "type": "stop"}]
+    res3 = bb.submit_alpaca_order(
+        "SPY", "SELL", notional_dollars=3000.0, entry_price=700.0, account_mode="DEMO", keys_path=kp, close_position=False
+    )
+    assert res3["id"] == "trim-ord-1"
+    assert any(m == "DELETE" and u.endswith("/orders/child-stop-1") for m, u, *_ in calls)
+    post_bodies = [b for m, _u, _p, b in calls if m == "POST"]
+    assert len(post_bodies) == 1
+    assert post_bodies[0]["qty"] == "4"
+    assert "notional" not in post_bodies[0]
+
+    # 4. Already closed position (404) refuses to sell so we never accidentally open a short!
+    calls.clear()
+    pos_state.pop("NVDA", None)
+    with pytest.raises(RuntimeError, match="no open position"):
+        bb.submit_alpaca_order(
+            "NVDA", "SELL", notional_dollars=1000.0, entry_price=130.0, account_mode="DEMO", keys_path=kp
+        )
+    assert not any(m == "POST" for m, *_ in calls)
+
+
+def test_incident_tracker_deduplicates_throttles_redacts_and_resolves(tmp_path: Path) -> None:
+    import json
+    from src.trading.incident_tracker import IncidentTracker, format_incident_report_for_ai
+
+    db_p = tmp_path / "inc.db"
+    jl_p = tmp_path / "incidents.jsonl"
+    tracker = IncidentTracker(db_path=db_p, jsonl_path=jl_p)
+
+    sent: list[dict] = []
+
+    def _fake_alert(plain: str, channel: str = "market_alerts", discord_payload: dict | None = None):
+        sent.append({"plain": plain, "channel": channel, "payload": discord_payload})
+        return ["ok"]
+
+    # First occurrence -> NEW incident, writes JSONL, alerts Discord once, redacts secret keys
+    e1 = RuntimeError(
+        'Alpaca DEMO order rejected (403): {"available":"119","code":40310000,"message":"insufficient qty available for order (requested: 119.0072, available: 119)"}'
+    )
+    inc1 = tracker.capture(
+        "broker_order",
+        e1,
+        ticker="TLT",
+        context={"notional_dollars": 9742.53, "api_key": "SUPER_SECRET"},
+        include_traceback=True,
+        send_discord=True,
+        cooldown_hours=4.0,
+        alert_fn=_fake_alert,
+    )
+    assert inc1.is_new is True
+    assert inc1.occurrences == 1
+    assert inc1.notified_discord is True
+    assert len(sent) == 1
+    assert f"#INC-{inc1.id}" in sent[0]["payload"]["content"]
+    assert "40310000" in sent[0]["payload"]["content"]
+    assert "SUPER_SECRET" not in inc1.context_json
+    assert "[REDACTED]" in inc1.context_json
+
+    # Second occurrence with slightly different numbers -> deduplicated to SAME incident & NO duplicate Discord spam!
+    e2 = RuntimeError(
+        'Alpaca DEMO order rejected (403): {"available":"119","code":40310000,"message":"insufficient qty available for order (requested: 119.0099, available: 119)"}'
+    )
+    inc2 = tracker.capture(
+        "broker_order",
+        e2,
+        ticker="TLT",
+        context={"notional_dollars": 9744.10},
+        send_discord=True,
+        cooldown_hours=4.0,
+        alert_fn=_fake_alert,
+    )
+    assert inc2.id == inc1.id
+    assert inc2.is_new is False
+    assert inc2.occurrences == 2
+    assert inc2.notified_discord is False
+    assert len(sent) == 1  # cooldown respected!
+
+    # Health summary shows 1 open bug with 2 hits
+    h = tracker.get_health_summary(hours=24)
+    assert h["status"] == "NEEDS ATTENTION"
+    assert h["open_count"] == 1
+    assert h["open_occurrences"] == 2
+
+    # JSONL archive contains structured record without secrets
+    lines = [json.loads(line) for line in jl_p.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(lines) == 1
+    assert lines[0]["incident_id"] == inc1.id
+    assert lines[0]["context"]["api_key"] == "[REDACTED]"
+
+    # Copy-paste AI report contains full untruncated detail
+    open_df = tracker.list_incidents(status="OPEN")
+    report_md = format_incident_report_for_ai(open_df.iloc[0].to_dict())
+    assert f"#INC-{inc1.id}" in report_md
+    assert "119.0099" in report_md
+
+    # Resolving flips health back to HEALTHY
+    assert tracker.resolve_incident(inc1.id, "Fixed atomic close") is True
+    h_after = tracker.get_health_summary(hours=24)
+    assert h_after["status"] == "HEALTHY"
+    assert h_after["open_count"] == 0
+

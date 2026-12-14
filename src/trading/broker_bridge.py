@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -253,6 +255,52 @@ def cancel_alpaca_order(
     return bool(r.ok)
 
 
+def _cancel_open_alpaca_orders_for_symbol(
+    base_url: str,
+    headers: dict[str, str],
+    sym: str,
+) -> int:
+    """Cancel any open/pending Alpaca orders for a single symbol. Returns count cancelled."""
+    cancelled = 0
+    try:
+        open_r = requests.get(
+            f"{base_url}/orders",
+            headers=headers,
+            params={"status": "open", "symbols": sym},
+            timeout=8,
+        )
+        if open_r.ok and isinstance(open_r.json(), list):
+            for o in open_r.json():
+                oid = o.get("id")
+                if oid:
+                    del_r = requests.delete(f"{base_url}/orders/{oid}", headers=headers, timeout=6)
+                    if del_r.ok:
+                        cancelled += 1
+    except Exception:
+        pass
+    return cancelled
+
+
+def _close_alpaca_position_atomic(
+    base_url: str,
+    headers: dict[str, str],
+    sym: str,
+    account_mode: str,
+) -> dict[str, object]:
+    """Atomically cancel child bracket/stop orders and liquidate 100% of an open Alpaca position."""
+    resp = requests.delete(
+        f"{base_url}/positions/{sym}",
+        headers=headers,
+        params={"cancel_orders": "true"},
+        timeout=10,
+    )
+    if not resp.ok:
+        raise RuntimeError(
+            f"Alpaca {account_mode} close position {sym} rejected ({resp.status_code}): {resp.text[:250]}"
+        )
+    return resp.json()
+
+
 def submit_alpaca_order(
     ticker: str,
     side: str,
@@ -262,32 +310,89 @@ def submit_alpaca_order(
     stop_loss: float | None = None,
     take_profit: float | None = None,
     keys_path: str | Path = DEFAULT_BROKER_KEYS_PATH,
+    close_position: bool = False,
 ) -> dict[str, object]:
-    """Submit an order strictly to Alpaca Paper (DEMO) or Alpaca Live (LIVE)."""
+    """Submit an order strictly to Alpaca Paper (DEMO) or Alpaca Live (LIVE).
+
+    For SELL orders:
+    - When ``close_position=True`` (or the requested notional is >=98.5% of the live Alpaca position),
+      uses Alpaca's atomic ``DELETE /v2/positions/{symbol}?cancel_orders=true`` endpoint so fractional
+      price-tick rounding never requests more shares than held (preventing HTTP 40310000 rejections).
+    - For partial trims, cancels open child legs and submits an exact share ``qty`` capped strictly
+      at the live held quantity (and refuses to short if the position is already closed).
+    """
     base_url, headers = _alpaca_endpoint_and_headers(account_mode, keys_path)
     sym = ticker.strip().upper()
     side_l = side.strip().lower()
     whole_qty = int(notional_dollars // entry_price) if entry_price > 0 else 0
 
-    # On SELL, first cancel any open bracket/stop orders holding shares for this symbol so Alpaca doesn't reject with held_for_orders (403)
     if side_l == "sell":
+        if close_position:
+            return _close_alpaca_position_atomic(base_url, headers, sym, account_mode)
+
+        # Inspect live position so partial trims never overshoot available shares or short a closed position
+        held_qty: float | None = None
+        live_pos_price: float = entry_price
         try:
-            open_r = requests.get(
-                f"{base_url}/orders",
-                headers=headers,
-                params={"status": "open", "symbols": sym},
-                timeout=8,
-            )
-            if open_r.ok and isinstance(open_r.json(), list):
-                for o in open_r.json():
-                    oid = o.get("id")
-                    if oid:
-                        requests.delete(f"{base_url}/orders/{oid}", headers=headers, timeout=6)
+            pos_r = requests.get(f"{base_url}/positions/{sym}", headers=headers, timeout=8)
+            if pos_r.status_code == 404:
+                raise RuntimeError(
+                    f"Alpaca {account_mode} has no open position in {sym} (404) — skipping SELL to avoid shorting."
+                )
+            if pos_r.ok and isinstance(pos_r.json(), dict):
+                pos_data = pos_r.json()
+                held_qty = float(pos_data.get("qty") or 0.0)
+                cur_p = float(pos_data.get("current_price") or 0.0)
+                if cur_p > 0:
+                    live_pos_price = cur_p
+        except RuntimeError:
+            raise
         except Exception:
-            pass
+            held_qty = None
+
+        if held_qty is not None:
+            if held_qty <= 1e-8:
+                raise RuntimeError(
+                    f"Alpaca {account_mode} held qty for {sym} is 0 — skipping SELL to avoid shorting."
+                )
+            ref_price = live_pos_price if live_pos_price > 0 else entry_price
+            desired_qty = (notional_dollars / ref_price) if ref_price > 0 else held_qty
+            # Full exit (or within 1.5% / overshooting due to quote tick): close atomically
+            if desired_qty >= held_qty * 0.985:
+                return _close_alpaca_position_atomic(base_url, headers, sym, account_mode)
+
+            # Partial TRIM: release any held bracket legs, then sell exact floored share qty <= held_qty
+            cancelled = _cancel_open_alpaca_orders_for_symbol(base_url, headers, sym)
+            if cancelled > 0:
+                time.sleep(0.25)
+
+            if held_qty >= 1.0 and abs(held_qty - round(held_qty)) < 1e-6 and desired_qty >= 1.0:
+                sell_qty_str = str(min(int(math.floor(desired_qty)), int(round(held_qty))))
+            else:
+                safe_qty = min(math.floor(desired_qty * 1_000_000) / 1_000_000, held_qty)
+                if safe_qty <= 1e-6:
+                    return _close_alpaca_position_atomic(base_url, headers, sym, account_mode)
+                sell_qty_str = f"{safe_qty:.6f}".rstrip("0").rstrip(".")
+
+            body: dict[str, object] = {
+                "symbol": sym,
+                "qty": sell_qty_str,
+                "side": "sell",
+                "type": "market",
+                "time_in_force": "day",
+            }
+            resp = requests.post(f"{base_url}/orders", headers=headers, json=body, timeout=10)
+            if not resp.ok:
+                raise RuntimeError(f"Alpaca {account_mode} order rejected ({resp.status_code}): {resp.text[:250]}")
+            return resp.json()
+
+        # Fallback if GET /positions/{sym} was temporarily unavailable: release child orders first
+        cancelled = _cancel_open_alpaca_orders_for_symbol(base_url, headers, sym)
+        if cancelled > 0:
+            time.sleep(0.25)
 
     if side_l == "buy" and whole_qty >= 1 and stop_loss and take_profit and stop_loss < entry_price < take_profit:
-        body: dict[str, object] = {
+        body = {
             "symbol": sym,
             "qty": str(whole_qty),
             "side": "buy",

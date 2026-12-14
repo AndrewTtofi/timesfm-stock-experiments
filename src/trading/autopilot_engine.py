@@ -19,11 +19,13 @@ from src.trading.alerts import (
 )
 from src.trading.plain_english import explain_autopilot_proposal_layman
 from src.trading.autopilot_state import (
+    DEFAULT_AUTOPILOT_DB,
     AutopilotConfig,
     AutopilotStore,
     load_autopilot_config,
     save_autopilot_config,
 )
+from src.trading.incident_tracker import DEFAULT_INCIDENTS_JSONL, IncidentTracker
 from src.trading.broker_bridge import (
     emergency_cancel_and_flatten_alpaca,
     extract_pending_order_symbols,
@@ -77,6 +79,14 @@ class AutopilotCycleResult:
     summary: str = ""
     actions_taken: list[str] = field(default_factory=list)
     action_rows: list[list[str]] = field(default_factory=list)
+    error_details: list[str] = field(default_factory=list)
+
+
+def _tracker_for_store(store: AutopilotStore) -> IncidentTracker:
+    """Create an IncidentTracker sharing the same SQLite DB (and isolated JSONL in tests)."""
+    if store.db_path == DEFAULT_AUTOPILOT_DB:
+        return IncidentTracker(db_path=store.db_path, jsonl_path=DEFAULT_INCIDENTS_JSONL)
+    return IncidentTracker(db_path=store.db_path, jsonl_path=store.db_path.with_name("incidents.jsonl"))
 
 
 _NY_TZ = ZoneInfo("America/New_York")
@@ -234,48 +244,65 @@ def approve_proposal(
     total_friction = c.fee_bps + c.slippage_bps
     acct_mode = c.account_mode.upper()
 
-    if acct_mode == "LIVE":
-        # Strict 4-lock safety guard before touching real money!
-        validate_live_order_safety(c, notional, st_db)
-        res = submit_alpaca_order(
+    tracker = _tracker_for_store(st_db)
+    try:
+        if acct_mode == "LIVE":
+            # Strict 4-lock safety guard before touching real money!
+            validate_live_order_safety(c, notional, st_db)
+            res = submit_alpaca_order(
+                ticker=sym,
+                side=side,
+                notional_dollars=notional,
+                entry_price=live_p,
+                account_mode="LIVE",
+                stop_loss=prop["stop_loss"],
+                take_profit=prop["take_profit"],
+                close_position=(action == "SELL"),
+            )
+            ord_id = str(res.get("id") or "")
+            st_db.record_broker_execution("LIVE", sym, side, notional, ord_id)
+            msg = f"[LIVE REAL MONEY] Approved #{prop_id} → Alpaca LIVE {side} {sym} ${notional:,.2f} @ ${live_p:,.2f} ({feed}, id={ord_id})"
+        elif c.use_alpaca_paper:
+            res = submit_alpaca_order(
+                ticker=sym,
+                side=side,
+                notional_dollars=notional,
+                entry_price=live_p,
+                account_mode="DEMO",
+                stop_loss=prop["stop_loss"],
+                take_profit=prop["take_profit"],
+                close_position=(action == "SELL"),
+            )
+            ord_id = str(res.get("id") or "")
+            st_db.record_broker_execution("DEMO", sym, side, notional, ord_id)
+            msg = f"[DEMO PAPER] Approved #{prop_id} → Alpaca Paper {side} {sym} ${notional:,.0f} @ ${live_p:,.2f} ({feed}, id={ord_id})"
+        else:
+            bk.execute_order(
+                ticker=sym,
+                side=side,
+                notional_dollars=notional,
+                price=live_p,
+                fee_bps=total_friction,
+                stop_loss=prop["stop_loss"] if side == "BUY" else None,
+                take_profit=prop["take_profit"] if side == "BUY" else None,
+                source="autopilot_approved",
+                rationale=f"[DEMO] Co-Pilot Approved #{prop_id}: {prop['rationale']}",
+            )
+            st_db.record_broker_execution("DEMO", sym, side, notional, "local_sqlite")
+            msg = f"[DEMO PAPER] Approved #{prop_id} → Local Paper {side} {sym} ${notional:,.0f} @ ${live_p:,.2f} ({feed}, {total_friction:.0f}bps friction)"
+    except Exception as exc:
+        inc = tracker.capture(
+            "ui_approval",
+            exc,
             ticker=sym,
-            side=side,
-            notional_dollars=notional,
-            entry_price=live_p,
-            account_mode="LIVE",
-            stop_loss=prop["stop_loss"],
-            take_profit=prop["take_profit"],
+            severity="ERROR",
+            context={"proposal_id": prop_id, "action": action, "side": side, "notional_dollars": notional, "account_mode": acct_mode},
+            include_traceback=True,
+            send_discord=c.send_discord_alerts,
+            alert_fn=send_alert_message,
         )
-        ord_id = str(res.get("id") or "")
-        st_db.record_broker_execution("LIVE", sym, side, notional, ord_id)
-        msg = f"[LIVE REAL MONEY] Approved #{prop_id} → Alpaca LIVE {side} {sym} ${notional:,.2f} @ ${live_p:,.2f} ({feed}, id={ord_id})"
-    elif c.use_alpaca_paper:
-        res = submit_alpaca_order(
-            ticker=sym,
-            side=side,
-            notional_dollars=notional,
-            entry_price=live_p,
-            account_mode="DEMO",
-            stop_loss=prop["stop_loss"],
-            take_profit=prop["take_profit"],
-        )
-        ord_id = str(res.get("id") or "")
-        st_db.record_broker_execution("DEMO", sym, side, notional, ord_id)
-        msg = f"[DEMO PAPER] Approved #{prop_id} → Alpaca Paper {side} {sym} ${notional:,.0f} @ ${live_p:,.2f} ({feed}, id={ord_id})"
-    else:
-        bk.execute_order(
-            ticker=sym,
-            side=side,
-            notional_dollars=notional,
-            price=live_p,
-            fee_bps=total_friction,
-            stop_loss=prop["stop_loss"] if side == "BUY" else None,
-            take_profit=prop["take_profit"] if side == "BUY" else None,
-            source="autopilot_approved",
-            rationale=f"[DEMO] Co-Pilot Approved #{prop_id}: {prop['rationale']}",
-        )
-        st_db.record_broker_execution("DEMO", sym, side, notional, "local_sqlite")
-        msg = f"[DEMO PAPER] Approved #{prop_id} → Local Paper {side} {sym} ${notional:,.0f} @ ${live_p:,.2f} ({feed}, {total_friction:.0f}bps friction)"
+        st_db.log_event("ERROR", f"APPROVAL ERROR (#INC-{inc.id}) {action} {sym}: {exc}", severity="ERROR")
+        raise
 
     st_db.mark_proposal(prop_id, "APPROVED")
     st_db.log_event("EXECUTION", msg, severity="WARNING" if acct_mode == "LIVE" else "SUCCESS")
@@ -601,18 +628,21 @@ def send_daily_discord_briefing(
     deriv_ret_pct = (deriv_pnl / deriv_inv * 100.0) if deriv_inv > 0 else 0.0
     deriv_closed = dj.list_positions(status="CLOSED")
     b80_txt = f"{sc['band_80_pct']:.1f}%" if sc.get("band_80_pct") is not None else "Pending"
+    health = IncidentTracker().get_health_summary(hours=24)
+    health_val = f"{health['open_count']} open" if health["open_count"] else "0 open bugs"
     books_tbl = format_discord_table(
         ["Book / Report", "State", "Value / Score", "Plain English"],
         [
             ["Options & Futures", f"{len(deriv_open)} OPEN / {len(deriv_closed)} CLOSED", f"{fmt_signed_usd(deriv_pnl)} ({deriv_ret_pct:+.1f}%)", f"Reserved ${deriv_inv:,.0f}"],
             ["AI Forecast Ledger", f"{sc['graded']} / {sc['total']} graded", f"{sc['pending']} pending", "Checked against real closes"],
             ["AI Accuracy", f"Dir Hit: {hit_txt}", f"80% Band: {b80_txt}", "Higher = more accurate AI"],
+            ["System Health", health["status"], health_val, health["summary_plain"][:34]],
         ],
         alignments=["l", "l", "r", "l"],
-        max_col_width=28,
+        max_col_width=34,
         max_width=92,
     )
-    sections.extend(["**📐 Options/Futures & AI Report Card**", books_tbl])
+    sections.extend(["**📐 Options/Futures, AI Report Card & System Health**", books_tbl])
 
     payload = {
         "username": "Sentinel AI · Autopilot",
@@ -774,6 +804,13 @@ def _finalize_and_report_cycle(
             if extra > 0:
                 desc_parts.append(f"• …and {extra} more (see Dashboard → Autopilot Log)")
             desc_parts.append(act_guide)
+        if res.error_details:
+            err_block = "\n".join(res.error_details[:4])
+            if len(err_block) > 750:
+                err_block = err_block[:747] + "..."
+            desc_parts.append(
+                f"**🐛 Captured Error Details (saved in Bug Tracker & `data/incidents.jsonl`):**\n```\n{err_block}\n```"
+            )
         if note:
             desc_parts.append(f"**Note:** {note}")
 
@@ -815,6 +852,7 @@ def run_autopilot_cycle(
     dj = journal or DerivativesPaperJournal()
     led = ledger or LivePredictionLedger()
     st_db = store or AutopilotStore()
+    tracker = _tracker_for_store(st_db)
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
     # 1. Evaluate all 3 Intelligence Shields
@@ -848,8 +886,16 @@ def run_autopilot_cycle(
             msg = f"Auto-graded {graded} matured prediction(s) in Live Prediction Ledger."
             res.actions_taken.append(msg)
             st_db.log_event("LEDGER", msg, severity="INFO")
-    except Exception:
-        pass
+    except Exception as exc:
+        inc = tracker.capture(
+            "prediction_ledger",
+            exc,
+            severity="WARNING",
+            include_traceback=True,
+            send_discord=c.send_discord_alerts,
+            alert_fn=send_alert_message,
+        )
+        st_db.log_event("ERROR", f"Prediction Ledger grading error (#INC-{inc.id}): {exc}", severity="WARNING")
 
     # 2b. Offline Stop-Loss / Trailing-Stop / Target Bar-by-Bar Catch-Up (catches hits while PC was off!)
     if c.account_mode.upper() == "DEMO":
@@ -862,8 +908,16 @@ def run_autopilot_cycle(
             for ev in rep.events:
                 ev_tag = "CLOSED" if ("STOP" in ev.upper() or "TARGET" in ev.upper() or "CLOSED" in ev.upper()) else "TRAIL UP"
                 res.action_rows.append([ev_tag, "—", "—", "—", ev])
-        except Exception:
-            pass
+        except Exception as exc:
+            inc = tracker.capture(
+                "stop_replay",
+                exc,
+                severity="WARNING",
+                include_traceback=True,
+                send_discord=c.send_discord_alerts,
+                alert_fn=send_alert_message,
+            )
+            st_db.log_event("ERROR", f"Offline stop replay error (#INC-{inc.id}): {exc}", severity="WARNING")
 
     # 3. Monitor open Stock/ETF positions (Trailing Stops + Hard Stops + Circuit Breakers)
     pos_raw = bk.get_positions_raw()
@@ -968,8 +1022,16 @@ def run_autopilot_cycle(
                     }
                     for p in a_info.get("positions", [])
                 }
-        except Exception:
-            pass
+        except Exception as exc:
+            inc = tracker.capture(
+                "alpaca_sync",
+                exc,
+                severity="WARNING",
+                context={"stage": "account_info", "account_mode": c.account_mode},
+                send_discord=c.send_discord_alerts,
+                alert_fn=send_alert_message,
+            )
+            st_db.log_event("ERROR", f"Alpaca account sync error (#INC-{inc.id}): {exc}", severity="WARNING")
         try:
             open_orders = get_alpaca_open_orders(c.account_mode.upper())
             pending_buy_syms, pending_sell_syms = extract_pending_order_symbols(open_orders)
@@ -977,8 +1039,16 @@ def run_autopilot_cycle(
             # Fail closed on auto-execution if we cannot verify pending broker orders
             alpaca_open_orders_ok = False
             res.execution_errors += 1
-            err_msg = f"Could not read Alpaca open orders ({exc}); skipping auto-execution this cycle to prevent duplicate orders."
+            inc = tracker.capture(
+                "alpaca_sync",
+                exc,
+                severity="ERROR",
+                context={"stage": "open_orders", "account_mode": c.account_mode},
+                send_discord=False,
+            )
+            err_msg = f"Could not read Alpaca open orders (#INC-{inc.id}: {exc}); skipping auto-execution this cycle to prevent duplicate orders."
             res.actions_taken.append(err_msg)
+            res.error_details.append(f"[#INC-{inc.id}] {inc.title}: {exc}")
             st_db.log_event("ERROR", err_msg, severity="WARNING")
 
     eff_max_pos = max(4.0, round(c.max_position_pct * combined_mult, 1))
@@ -1073,6 +1143,7 @@ def run_autopilot_cycle(
                         account_mode="DEMO",
                         stop_loss=sig.stop_loss_price if side_word == "BUY" else None,
                         take_profit=sig.take_profit_price if side_word == "BUY" else None,
+                        close_position=(sig.action == "SELL"),
                     )
                     st_db.record_broker_execution("DEMO", sig.ticker, side_word, trade_dollars, str(ord_res.get("id") or ""))
                     if side_word == "BUY":
@@ -1141,11 +1212,28 @@ def run_autopilot_cycle(
                 st_db.log_event("AUTO_EXECUTION", msg, severity="SUCCESS")
             except Exception as exc:
                 res.execution_errors += 1
-                err_msg = f"AUTO-EXEC ERROR {side_word} {sig.ticker}: {exc}"
+                inc = tracker.capture(
+                    "broker_order",
+                    exc,
+                    ticker=sig.ticker,
+                    severity="ERROR",
+                    context={
+                        "action": sig.action,
+                        "side": side_word,
+                        "notional_dollars": round(trade_dollars, 2),
+                        "price": sig.current_price,
+                        "account_mode": c.account_mode,
+                        "use_alpaca_paper": c.use_alpaca_paper,
+                    },
+                    include_traceback=True,
+                    send_discord=False,
+                )
+                err_msg = f"AUTO-EXEC ERROR {side_word} {sig.ticker} (#INC-{inc.id}): {exc}"
                 res.actions_taken.append(err_msg)
                 res.action_rows.append(
-                    ["ERROR", sig.ticker, f"${trade_dollars:,.0f}", f"${sig.current_price:,.2f}", str(exc)[:24]]
+                    ["ERROR", sig.ticker, f"${trade_dollars:,.0f}", f"${sig.current_price:,.2f}", f"#INC-{inc.id}: {inc.title[:30]}"]
                 )
+                res.error_details.append(f"[#INC-{inc.id} · {side_word} {sig.ticker}] {inc.plain_english}\nRaw: {exc}")
                 st_db.log_event("ERROR", err_msg, severity="ERROR")
         else:
             # A re-scan refreshes an already-pending proposal; only a genuinely new one is alert-worthy.
