@@ -58,6 +58,19 @@ def _parse_option_legs(legs_summary: str) -> list[tuple[str, float, str]]:
     return legs
 
 
+def estimate_option_spread_delta(legs_summary: str, entry_spot: float) -> float:
+    """Estimate realistic net spread delta from parsed strikes & spot price (avoids harsh flat 0.35 stop-outs)."""
+    legs = _parse_option_legs(legs_summary)
+    if len(legs) == 1:
+        return 0.45
+    if len(legs) == 2 and entry_spot > 0:
+        width = abs(legs[0][1] - legs[1][1])
+        if width > 0:
+            # Narrow OTM vertical spreads (~1-2% of spot) have net delta ~0.08-0.16; wider spreads up to 0.25
+            return round(min(0.25, max(0.08, (width / entry_spot) * 5.0)), 3)
+    return 0.18
+
+
 def _lookup_chain_mid(chain_df: pd.DataFrame, strike: float) -> float | None:
     if chain_df is None or chain_df.empty:
         return None
@@ -164,8 +177,7 @@ def mark_derivatives_position_live(
         # 2. Fallback: smooth directional delta approximation from live underlying spot move
         dir_sign = 1.0 if direction == "BULLISH" else (-1.0 if direction == "BEARISH" else 0.0)
         if dir_sign != 0.0 and entry_spot > 0:
-            # Approximate net spread delta (~0.35 for vertical spreads, ~0.50 for single legs)
-            approx_delta = 0.50 if len(legs) == 1 else 0.35
+            approx_delta = estimate_option_spread_delta(str(pos.get("legs_summary") or ""), entry_spot)
             raw_pnl = dir_sign * (live_spot - entry_spot) * approx_delta * 100.0 * contracts
             pnl = max(raw_pnl, -max_loss)
             if max_profit is not None:

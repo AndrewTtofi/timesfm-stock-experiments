@@ -255,6 +255,80 @@ def cancel_alpaca_order(
     return bool(r.ok)
 
 
+def ratchet_alpaca_trailing_stop(
+    ticker: str,
+    held_qty: float,
+    live_price: float,
+    candidate_stop: float,
+    open_orders: list[dict[str, Any]],
+    account_mode: str = "DEMO",
+    keys_path: str | Path = DEFAULT_BROKER_KEYS_PATH,
+) -> tuple[bool, str]:
+    """Ratchet an Alpaca stop-loss order upward (or attach a protective stop if none exists).
+
+    - Never lowers an existing stop.
+    - Never sets a stop above 99.5% of live_price (avoids immediate accidental market fill).
+    - Uses ``PATCH /v2/orders/{id}`` when an existing stop leg is present; otherwise attaches
+      a GTC whole-share stop order only if no other sell order is locking those shares.
+    """
+    sym = ticker.strip().upper()
+    new_stop = round(float(candidate_stop), 2)
+    if new_stop <= 0 or live_price <= 0 or new_stop >= round(live_price * 0.995, 2):
+        return False, ""
+
+    base_url, headers = _alpaca_endpoint_and_headers(account_mode, keys_path)
+    sym_sell_orders = [
+        o
+        for o in open_orders
+        if str(o.get("symbol") or "").strip().upper() == sym
+        and str(o.get("side") or "").strip().lower() == "sell"
+    ]
+    stop_orders = [
+        o for o in sym_sell_orders if str(o.get("type") or "").strip().lower() in ("stop", "stop_limit")
+    ]
+
+    if stop_orders:
+        updated_any = False
+        notes: list[str] = []
+        for so in stop_orders:
+            oid = str(so.get("id") or "")
+            old_stop = float(so.get("stop_price") or 0.0)
+            if not oid or new_stop <= old_stop + 0.01:
+                continue
+            r = requests.patch(
+                f"{base_url}/orders/{oid}",
+                headers=headers,
+                json={"stop_price": f"{new_stop:.2f}"},
+                timeout=8,
+            )
+            if r.ok:
+                updated_any = True
+                notes.append(f"${old_stop:,.2f} → ${new_stop:,.2f}")
+        if updated_any:
+            return True, f"Alpaca trailing stop ratcheted UP on {sym}: {', '.join(notes)} (live ${live_price:,.2f})."
+        return False, ""
+
+    # No open stop order: attach a protective GTC stop for whole shares only if nothing else holds them
+    whole_shares = int(math.floor(float(held_qty)))
+    if whole_shares >= 1 and not sym_sell_orders:
+        r = requests.post(
+            f"{base_url}/orders",
+            headers=headers,
+            json={
+                "symbol": sym,
+                "qty": str(whole_shares),
+                "side": "sell",
+                "type": "stop",
+                "stop_price": f"{new_stop:.2f}",
+                "time_in_force": "gtc",
+            },
+            timeout=8,
+        )
+        if r.ok:
+            return True, f"Attached protective Alpaca GTC stop on {sym} ({whole_shares} sh @ ${new_stop:,.2f}, live ${live_price:,.2f})."
+    return False, ""
+
+
 def _cancel_open_alpaca_orders_for_symbol(
     base_url: str,
     headers: dict[str, str],

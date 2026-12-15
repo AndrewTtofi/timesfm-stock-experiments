@@ -305,21 +305,23 @@ def evaluate_all_challenges(
         elif mode == "DERIV_IDS":
             d_ids = [int(x) for x in r.get("deriv_ids", [])]
             tot_pnl = 0.0
-            tot_res = 0.0
+            open_val = 0.0
             for did in d_ids:
                 pos = deriv_by_id.get(did)
                 if not pos:
                     continue
                 out = mark_derivatives_position_live(pos, price_cache=p_cache)
                 tot_pnl += out.pnl_dollars
-                tot_res += out.invested
+                pos_status = str(pos.get("status", "OPEN")).upper()
+                if pos_status == "OPEN":
+                    open_val += max(out.current_value, 0.0)
                 sym = str(pos["ticker"]).upper()
                 holdings_eval.append(
                     {
                         "ticker": sym,
                         "strategy": str(pos.get("strategy", "")),
                         "legs": str(pos.get("legs_summary", "")),
-                        "status": str(pos.get("status", "OPEN")),
+                        "status": pos_status,
                         "invested": out.invested,
                         "value": out.current_value,
                         "pnl": out.pnl_dollars,
@@ -327,9 +329,9 @@ def evaluate_all_challenges(
                         "detail": f"{sym} {pos.get('strategy','')}: ${out.current_value:,.0f} ({out.pnl_dollars:+,.2f})",
                     }
                 )
-            invested_val = tot_res
-            cash_val = max(init_cap - tot_res, 0.0)
             cur_val = max(init_cap + tot_pnl, 0.0)
+            invested_val = open_val
+            cash_val = max(cur_val - open_val, 0.0)
         else:
             # BASKET mode (Stocks / ETFs / Growth virtual basket marked live to Yahoo/IEX)
             tot_mkt = 0.0
@@ -448,7 +450,7 @@ def launch_full_parallel_suite(
             initial_capital=100_000.0,
             benchmark_ticker="SPY",
             benchmark_start_price=spy_px,
-            goal_note="24/5 Full-Auto Paper on Alpaca PA3AW00Z2 with server-side Bracket Stops & VIX/Fed Shields.",
+            goal_note="24/5 Full-Auto Paper on Alpaca Paper with server-side Bracket Stops & VIX/Fed Shields.",
         )
         created_ids.append(cid)
 
@@ -509,6 +511,12 @@ def launch_full_parallel_suite(
         best_o = next((p for p in o_plans if p.is_best_match), o_plans[1])
         opt_ids: list[int] = []
         for t in best_o.trades:
+            if t.direction == "Bullish":
+                opt_stop = min(t.tfm_lo10_price, round(t.spot_price * 0.96, 2))
+                opt_target = max(t.tfm_hi90_price, round(t.spot_price * 1.04, 2))
+            else:
+                opt_stop = max(t.tfm_hi90_price, round(t.spot_price * 1.04, 2))
+                opt_target = min(t.tfm_lo10_price, round(t.spot_price * 0.96, 2))
             pid = dj.open_position(
                 asset_type="Options",
                 plan_title=f"{n3} · {best_o.title}",
@@ -522,8 +530,8 @@ def launch_full_parallel_suite(
                 capital_reserved=t.capital_required,
                 max_profit=t.max_profit,
                 max_loss=t.max_loss,
-                stop_level=t.tfm_lo10_price if t.direction == "Bullish" else t.tfm_hi90_price,
-                target_level=t.tfm_hi90_price if t.direction == "Bullish" else t.tfm_lo10_price,
+                stop_level=opt_stop,
+                target_level=opt_target,
                 management_rule=t.management_rule,
             )
             opt_ids.append(pid)

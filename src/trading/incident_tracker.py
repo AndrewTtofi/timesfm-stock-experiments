@@ -450,7 +450,9 @@ class IncidentTracker:
         """Compact health snapshot for Dashboard banners & Daily Discord Briefings."""
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=hours)).replace(microsecond=0).isoformat()
         with self._connect() as conn:
-            open_rows = conn.execute("SELECT severity, occurrences, last_seen, title FROM incidents WHERE status = 'OPEN'").fetchall()
+            open_rows = conn.execute(
+                "SELECT severity, occurrences, last_seen, title FROM incidents WHERE status = 'OPEN' ORDER BY last_seen DESC, id DESC"
+            ).fetchall()
             recent_cnt = int(
                 conn.execute("SELECT COUNT(*) FROM incidents WHERE last_seen >= ?", (cutoff,)).fetchone()[0]
             )

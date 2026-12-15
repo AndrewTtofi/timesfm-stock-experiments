@@ -26,7 +26,9 @@ ALERT_CHANNELS: dict[str, str] = {
     "leaderboard": "#model-leaderboard: experiment sweep rankings",
     "backtests": "#backtest-results: walk-forward experiment runs",
     "portfolio": "#portfolio-benchmarks: Trade Desk portfolio backtests",
-    "system_bugs": "#system-bugs: captured runtime bugs & error incidents (optional; falls back to #market-alerts)",
+    "system_bugs": "#bug-reports: captured runtime bugs & error incidents (falls back to #market-alerts if unmapped)",
+    "code_updates": "#code-updates: commits, features, fixes and deploy notes",
+    "bug_reports": "#bug-reports: bug reports and repro steps",
 }
 
 
@@ -560,3 +562,104 @@ def send_discord_files(
         for fh in handles:
             fh.close()
     return f"Discord post delivered ({len(paths)} attachment(s))"
+
+
+def send_code_update(
+    title: str,
+    summary: str,
+    changes: list[tuple[str, str, str]],
+    *,
+    version: str = "",
+    commit_sha: str = "",
+    tests_note: str = "",
+    channel: str = "code_updates",
+    webhook_url: str | None = None,
+) -> list[str]:
+    """Post a plain-English code release / improvement changelog table to #code-updates."""
+    rows = [[area, what, why] for area, what, why in changes]
+    tbl = format_discord_table(
+        ["Area", "Update", "Plain-English Impact"],
+        rows,
+        alignments=["l", "l", "l"],
+        max_col_width=40,
+        max_width=92,
+    )
+    guide = format_column_guide(
+        [
+            ("Area", "which part of Sentinel AI was updated"),
+            ("Update", "what changed in code"),
+            ("Plain-English Impact", "how this helps stability, safety, or accuracy"),
+        ]
+    )
+    meta_bits: list[str] = []
+    if version:
+        meta_bits.append(f"Release `{version}`")
+    if commit_sha:
+        meta_bits.append(f"Commit `{commit_sha[:8]}`")
+    if tests_note:
+        meta_bits.append(tests_note)
+    meta_line = (" · ".join(meta_bits) + "\n") if meta_bits else ""
+    content = (
+        f"### 🚀 Code Update · {title}\n"
+        f"{meta_line}"
+        f"**Overview:** {summary}\n"
+        f"{tbl}\n{guide}"
+    )
+    return send_alert_message(
+        f"Code Update: {title} — {summary}",
+        webhook_url=webhook_url,
+        channel=channel,
+        discord_payload={
+            "username": "Sentinel AI · Code Updates",
+            "content": content,
+        },
+    )
+
+
+def send_bug_fix_update(
+    title: str,
+    summary: str,
+    fixes: list[tuple[str, str, str, str]],
+    *,
+    commit_sha: str = "",
+    tests_note: str = "",
+    channel: str = "bug_reports",
+    webhook_url: str | None = None,
+) -> list[str]:
+    """Post a plain-English resolved-bugs report table to #bug-reports."""
+    rows = [[sev, area, bug, fix] for sev, area, bug, fix in fixes]
+    tbl = format_discord_table(
+        ["Priority", "Area", "What Was Broken", "Fix Applied"],
+        rows,
+        alignments=["l", "l", "l", "l"],
+        max_col_width=32,
+        max_width=92,
+    )
+    guide = format_column_guide(
+        [
+            ("Priority", "HIGH (risk/trading impact) or MED (data/ops reliability)"),
+            ("What Was Broken", "the exact bug we spotted"),
+            ("Fix Applied", "how it was permanently fixed & verified"),
+        ]
+    )
+    meta_bits: list[str] = []
+    if commit_sha:
+        meta_bits.append(f"Commit `{commit_sha[:8]}`")
+    if tests_note:
+        meta_bits.append(tests_note)
+    meta_line = (" · ".join(meta_bits) + "\n") if meta_bits else ""
+    content = (
+        f"### 🛠️ Bug Fix Report · {title}\n"
+        f"{meta_line}"
+        f"**Summary:** {summary}\n"
+        f"{tbl}\n{guide}"
+    )
+    return send_alert_message(
+        f"Bug Fix Report: {title} — {summary}",
+        webhook_url=webhook_url,
+        channel=channel,
+        discord_payload={
+            "username": "Sentinel AI · Bug Fixes",
+            "content": content,
+        },
+    )

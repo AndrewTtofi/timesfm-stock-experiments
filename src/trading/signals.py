@@ -57,6 +57,8 @@ class TradeSuggestion:
     rationale: str
     what_it_is: str
     yahoo_url: str
+    raw_lo10_price: float = 0.0
+    raw_hi90_price: float = 0.0
 
 
 def _upcoming_earnings_warning(ticker: str) -> str:
@@ -95,6 +97,7 @@ def generate_trade_suggestions(
     horizon_days: int = 20,
     guardrails: RiskGuardrails | None = None,
     check_earnings: bool = True,
+    live_prices: dict[str, float] | None = None,
 ) -> tuple[list[TradeSuggestion], list[str]]:
     """Generate volatility-targeted, confluence-scored trade tickets with hard risk guardrails.
 
@@ -142,11 +145,14 @@ def generate_trade_suggestions(
         circuit_breaker_reason = f"Portfolio drawdown kill-switch hit ({current_drawdown_pct:.1f}% <= -{gr.max_drawdown_pct:.1f}%)"
 
     # Pass 1: score each asset and compute raw volatility-targeted desired weights
+    _CASH_LIKE_ETFS = {"SGOV", "BIL", "SHY", "USFR", "TFLO"}
     scored: list[dict[str, object]] = []
     for idx, (sym, _df, beh) in enumerate(asset_info):
         pt = fc.point[idx]
         qs = fc.quantiles[idx]
-        last_p = float(beh["last_price"])
+        yahoo_p = float(beh["last_price"])
+        override_p = float((live_prices or {}).get(sym) or 0.0)
+        last_p = override_p if override_p > 0 else yahoo_p
         cone = compute_implied_price_cone(last_p, pt, qs)
 
         end_mid = float(cone["mid"][-1])
@@ -174,14 +180,17 @@ def generate_trade_suggestions(
         tfm_pts = 0.0
         if proj_pct > 0:
             tfm_pts += min(20.0, 8.0 + proj_pct * 3.0)
+            if rr_ratio >= 1.15:
+                tfm_pts += 15.0
+            elif rr_ratio >= 0.95:
+                tfm_pts += 9.0
+            else:
+                tfm_pts += 3.0
         else:
-            tfm_pts += max(0.0, 8.0 + proj_pct * 2.5)
-        if rr_ratio >= 1.15:
-            tfm_pts += 15.0
-        elif rr_ratio >= 0.95:
-            tfm_pts += 9.0
-        else:
-            tfm_pts += 3.0
+            # Penalize negative TimesFM forecasts so we don't buy into predicted drops
+            tfm_pts += max(0.0, 4.0 + proj_pct * 3.0)
+            if rr_ratio >= 1.25:
+                tfm_pts += 4.0
 
         # Momentum & volatility sanity score (0..25)
         mom_pts = 15.0 if float(beh["ret_6m"]) > 0 else 5.0
@@ -195,8 +204,15 @@ def generate_trade_suggestions(
         stop_price = round(last_p * (1.0 - stop_dist_pct / 100.0), 2)
         target_price = round(max(end_hi, last_p * 1.02), 2)
 
-        # Desired weight: only allocate when confluence >= 55 and trend is not Downtrend
-        if score >= 55.0 and trend_str != "Downtrend":
+        pos = current_positions.get(sym)
+        held_shares = float(pos["shares"]) if pos else 0.0
+        held_val = held_shares * last_p
+        curr_w = (held_val / portfolio_equity) * 100.0 if portfolio_equity > 0 else 0.0
+
+        # Positive forecast requirement + entry/exit hysteresis (enter >= 58, hold until < 45)
+        min_proj = -0.05 if sym in _CASH_LIKE_ETFS else 0.0
+        forecast_supports_buy = proj_pct > min_proj
+        if score >= 58.0 and trend_str != "Downtrend" and forecast_supports_buy:
             # Volatility-targeted weight scaled by conviction score
             base_w = (gr.target_annual_vol_pct / pred_ann_vol_pct) * (score / 100.0) * 18.0
             # Risk-per-trade cap: position_weight * stop_dist_pct <= max_risk_per_trade_pct * 100
@@ -204,6 +220,9 @@ def generate_trade_suggestions(
             raw_w = min(base_w, risk_cap_w, gr.max_position_pct)
             if "size halved" in earn_warn:
                 raw_w *= 0.5
+        elif held_shares > 1e-8 and score >= 45.0 and trend_str != "Downtrend":
+            # Hysteresis hold zone: do NOT add into weak/negative forecast, but do NOT whipsaw-exit either
+            raw_w = min(curr_w, gr.max_position_pct)
         else:
             raw_w = 0.0
 
@@ -215,6 +234,8 @@ def generate_trade_suggestions(
                 "proj_pct": proj_pct,
                 "lo_pct": lo_pct,
                 "hi_pct": hi_pct,
+                "raw_lo10": round(end_lo, 4),
+                "raw_hi90": round(end_hi, 4),
                 "rr_ratio": rr_ratio,
                 "pred_vol": pred_ann_vol_pct,
                 "score": score,
@@ -317,6 +338,8 @@ def generate_trade_suggestions(
                 rationale=" ".join(rationale_parts),
                 what_it_is=asset_description(sym),
                 yahoo_url=asset_links(sym)["yahoo"],
+                raw_lo10_price=float(item["raw_lo10"]),
+                raw_hi90_price=float(item["raw_hi90"]),
             )
         )
 

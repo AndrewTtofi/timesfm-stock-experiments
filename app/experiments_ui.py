@@ -278,7 +278,7 @@ def _render_paper_deriv_detail(item: dict[str, object], key_prefix: str) -> None
             if st.button(
                 "Mark Position Closed",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
                 key=f"{key_prefix}_close_btn_{raw['id']}",
             ):
                 DerivativesPaperJournal().close_position(int(raw["id"]), ex_spot, ex_pnl)
@@ -304,7 +304,7 @@ def _render_paper_deriv_detail(item: dict[str, object], key_prefix: str) -> None
         data=snap.encode("utf-8"),
         file_name=f"paper_{str(raw.get('asset_type', 'deriv')).lower()}_{raw['id']}.json",
         mime="application/json",
-        use_container_width=True,
+        width="stretch",
         key=f"{key_prefix}_dl_deriv_{raw['id']}",
     )
 
@@ -372,7 +372,7 @@ def _render_paper_stock_detail(item: dict[str, object], key_prefix: str) -> None
 
     if st.button(
         f"Sell / Close {sym} Paper Position at Live Price (${float(raw['live_price']):,.2f})",
-        use_container_width=True,
+        width="stretch",
         key=f"{key_prefix}_sell_stock_{sym}",
     ):
         LocalPaperBroker().execute_order(
@@ -444,7 +444,7 @@ def _render_logged_experiment_detail(item: dict[str, object], key_prefix: str, p
         with st.expander("Live Mark-to-Market Breakdown (Best Match Plan)", expanded=True):
             st.dataframe(
                 live_df,
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
                 column_config={
                     "Invested ($)": st.column_config.NumberColumn("Invested ($)", format="$%.2f"),
@@ -463,7 +463,7 @@ def _render_logged_experiment_detail(item: dict[str, object], key_prefix: str, p
                 {"Parameter": str(k).replace("_", " ").title(), "Value": json.dumps(v) if isinstance(v, (dict, list)) else str(v)}
                 for k, v in in_dict.items()
             ]
-            st.dataframe(pd.DataFrame(in_rows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(in_rows), width="stretch", hide_index=True)
 
     details = exp_rec.get("details")
     st.markdown("**Complete Saved Breakdown**")
@@ -481,7 +481,7 @@ def _render_logged_experiment_detail(item: dict[str, object], key_prefix: str, p
                         st.caption(" · ".join(f"**{k.replace('_', ' ').title()}:** {v}" for k, v in summary_pairs.items()))
                     for sub_k in ("holdings", "trades", "positions"):
                         if sub_k in sub and isinstance(sub[sub_k], list) and sub[sub_k]:
-                            st.dataframe(pd.DataFrame(sub[sub_k]), use_container_width=True, hide_index=True)
+                            st.dataframe(pd.DataFrame(sub[sub_k]), width="stretch", hide_index=True)
     elif isinstance(details, dict) and details:
         if "bullets" in details and isinstance(details["bullets"], list):
             st.markdown(f"**Direct Answer:** {details.get('answer', '')}")
@@ -489,7 +489,7 @@ def _render_logged_experiment_detail(item: dict[str, object], key_prefix: str, p
                 st.markdown(f"- {b}")
         else:
             flat_rows = [{"Metric": str(k).replace("_", " ").title(), "Value": str(v)} for k, v in details.items()]
-            st.dataframe(pd.DataFrame(flat_rows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(flat_rows), width="stretch", hide_index=True)
 
     exp_id = int(exp_rec["id"])
     note_val = st.text_area(
@@ -500,11 +500,11 @@ def _render_logged_experiment_detail(item: dict[str, object], key_prefix: str, p
         height=75,
     )
     nb1, nb2 = st.columns(2)
-    if nb1.button("Save Note", type="primary", use_container_width=True, key=f"{key_prefix}_save_{exp_id}"):
+    if nb1.button("Save Note", type="primary", width="stretch", key=f"{key_prefix}_save_{exp_id}"):
         ExperimentsLog().update_note(exp_id, note_val)
         st.success("Note saved!")
         st.rerun()
-    if nb2.button("Delete Experiment", use_container_width=True, key=f"{key_prefix}_del_{exp_id}"):
+    if nb2.button("Delete Experiment", width="stretch", key=f"{key_prefix}_del_{exp_id}"):
         ExperimentsLog().delete_experiment(exp_id)
         st.session_state.pop("exp_unified_sel_uid", None)
         st.warning(f"Deleted experiment #{exp_id}.")
@@ -545,7 +545,7 @@ def render_experiments_tab(
     if ab1.button(
         "🚀 Launch All 4 Core Parallel Challenges (GPU)",
         type="primary",
-        use_container_width=True,
+        width="stretch",
         key="par_launch_suite",
         help="Launches Alpaca $100k Full-Auto + $1,000 Balanced ETFs + $1,000 Options Spreads + $10,000 CME Micro Futures simultaneously and logs all predictions.",
     ):
@@ -560,7 +560,7 @@ def render_experiments_tab(
 
     if ab2.button(
         f"📣 Post All {len(evals)} Challenges & Leaderboard to Discord",
-        use_container_width=True,
+        width="stretch",
         disabled=(len(evals) == 0),
         key="par_post_all_discord",
         help="Dispatches Stocks -> #stock-etf-plans, Options -> #options-desk, Futures -> #futures-desk, Leaderboard -> #model-leaderboard, and Scorecard -> #prediction-ledger.",
@@ -599,7 +599,7 @@ def render_experiments_tab(
         st.markdown("**🏆 Live Parallel Challenges Head-to-Head Leaderboard**")
         st.dataframe(
             pd.DataFrame(lb_rows),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             column_config={
                 "Initial ($)": st.column_config.NumberColumn("Initial ($)", format="$%.0f"),
@@ -650,10 +650,10 @@ def render_experiments_tab(
                     )
                     b_pause, b_del = st.columns(2)
                     toggle_lbl = "Pause" if ev.status == "ACTIVE" else "Resume"
-                    if b_pause.button(toggle_lbl, key=f"par_tog_{ev.id}", use_container_width=True):
+                    if b_pause.button(toggle_lbl, key=f"par_tog_{ev.id}", width="stretch"):
                         p_store.set_status(ev.id, "PAUSED" if ev.status == "ACTIVE" else "ACTIVE")
                         st.rerun()
-                    if b_del.button("Remove Challenge", key=f"par_del_{ev.id}", use_container_width=True):
+                    if b_del.button("Remove Challenge", key=f"par_del_{ev.id}", width="stretch"):
                         p_store.delete_challenge(ev.id)
                         st.rerun()
 
@@ -883,13 +883,13 @@ def render_experiments_tab(
     )
     f3.write("")
     f3.write("")
-    if f3.button("Refresh Live Prices", type="primary", use_container_width=True, key="exp_refresh_live"):
+    if f3.button("Refresh Live Prices", type="primary", width="stretch", key="exp_refresh_live"):
         st.rerun()
     f4.write("")
     f4.write("")
     if f4.button(
         "Replay Offline Stops",
-        use_container_width=True,
+        width="stretch",
         key="exp_replay_stops",
         help="Scans historical hourly/daily highs & lows since you opened each paper position to simulate any stop-losses, trailing stops, or profit targets that were touched while your PC or app was closed.",
     ):
@@ -942,7 +942,7 @@ def render_experiments_tab(
             st.caption("Click any row on the left to inspect how much you invested, live value, outcome & full details on the right:")
             sel_ev = st.dataframe(
                 t_df,
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
                 on_select="rerun",
                 selection_mode="single-row",
@@ -983,7 +983,7 @@ def render_experiments_tab(
             top_r1.markdown("#### Live Inspector Drawer")
             if top_r2.button(
                 "Pop Out Full Modal ↗",
-                use_container_width=True,
+                width="stretch",
                 key=f"popout_{chosen_item['uid']}",
                 help="Opens this trade/experiment in a large pop-up modal.",
             ):
@@ -1020,4 +1020,4 @@ def render_experiments_tab(
                     except Exception:
                         pass
                 bt_rows.append({"Run Folder": d.name, "Tickers": tickers_str})
-            st.dataframe(pd.DataFrame(bt_rows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(bt_rows), width="stretch", hide_index=True)

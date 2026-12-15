@@ -52,6 +52,42 @@ def _build_forecaster() -> TimesFM2p5Forecaster:
     return fm
 
 
+def should_send_briefing(
+    now_ny: datetime,
+    last_sent_date: str,
+    window: str,
+) -> bool:
+    """Return True if a weekday morning or evening briefing is due and has not yet been sent today."""
+    if now_ny.weekday() >= 5:
+        return False
+    today_ny = now_ny.strftime("%Y-%m-%d")
+    if last_sent_date == today_ny:
+        return False
+    mins = now_ny.hour * 60 + now_ny.minute
+    if window == "morning":
+        # 09:20 ET through 12:30 ET catch-up window (handles late PC boots cleanly)
+        return (9 * 60 + 20) <= mins < (12 * 60 + 30)
+    if window == "evening":
+        # 16:10 ET through 21:00 ET catch-up window
+        return (16 * 60 + 10) <= mins < (21 * 60)
+    return False
+
+
+def compute_sleep_seconds(now_ny: datetime, cycle_interval_minutes: int) -> int:
+    """Use fast cycle cadence during active US market/briefing hours and lighter 60m polling overnight/weekends."""
+    base_mins = max(5, int(cycle_interval_minutes or 15))
+    is_weekday = now_ny.weekday() < 5
+    mins = now_ny.hour * 60 + now_ny.minute
+    if is_weekday and (9 * 60) <= mins < (17 * 60):
+        return base_mins * 60
+    # Pre-market on weekdays: sleep up to 60 min but wake by 09:15 ET so 09:20 briefing is never delayed
+    if is_weekday and mins < (9 * 60):
+        mins_until_wake = max((9 * 60 + 15) - mins, base_mins)
+        return min(60, mins_until_wake) * 60
+    # Overnight after 17:00 ET or weekends: light 60-minute heartbeat
+    return max(base_mins, 60) * 60
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="TimesFM 24/5 Autonomous Paper Scheduler")
     parser.add_argument("--once", action="store_true", help="Run a single Autopilot cycle and exit.")
@@ -63,27 +99,19 @@ def main() -> None:
     tracker = IncidentTracker()
     store.log_event("DAEMON", "Background 24/5 Autopilot Scheduler started inside Docker.", severity="INFO")
 
-    last_morning_date = ""
-    last_evening_date = ""
-
     while True:
         cfg = load_autopilot_config()
         now_ny = datetime.now(NY_TZ)
         today_ny = now_ny.strftime("%Y-%m-%d")
-        is_weekday = now_ny.weekday() < 5
 
         try:
-            # 1. Morning Briefing around 09:20 ET (weekdays)
-            if (
-                is_weekday
-                and cfg.send_discord_alerts
-                and last_morning_date != today_ny
-                and (now_ny.hour == 9 and now_ny.minute >= 20)
-            ):
+            # 1. Morning Briefing (persisted in SQLite so restarts never duplicate & late boots catch up)
+            last_morning_date = store.get_state("last_morning_briefing_date", "")
+            if cfg.send_discord_alerts and should_send_briefing(now_ny, last_morning_date, "morning"):
                 try:
                     send_daily_discord_briefing("Morning Market & Autopilot Game Plan", cfg=cfg)
                     dispatch_all_parallel_challenges_to_discord("Morning Parallel Challenges Update")
-                    last_morning_date = today_ny
+                    store.set_state("last_morning_briefing_date", today_ny)
                     store.log_event("BRIEFING", "Sent Morning Discord Briefing + All Parallel Channel Updates.", severity="INFO")
                 except Exception as b_exc:
                     inc = tracker.capture(
@@ -96,17 +124,13 @@ def main() -> None:
                     )
                     store.log_event("ERROR", f"Morning briefing error (#INC-{inc.id}): {b_exc}", severity="ERROR")
 
-            # 2. Evening Recap around 16:10 ET (weekdays)
-            if (
-                is_weekday
-                and cfg.send_discord_alerts
-                and last_evening_date != today_ny
-                and (now_ny.hour == 16 and now_ny.minute >= 10)
-            ):
+            # 2. Evening Recap (persisted in SQLite with 16:10–21:00 ET catch-up window)
+            last_evening_date = store.get_state("last_evening_briefing_date", "")
+            if cfg.send_discord_alerts and should_send_briefing(now_ny, last_evening_date, "evening"):
                 try:
                     send_daily_discord_briefing("End-of-Day Paper P&L & Ledger Recap", cfg=cfg)
                     dispatch_all_parallel_challenges_to_discord("End-of-Day Parallel Challenges Recap")
-                    last_evening_date = today_ny
+                    store.set_state("last_evening_briefing_date", today_ny)
                     store.log_event("BRIEFING", "Sent Evening Discord Recap + All Parallel Channel Updates.", severity="INFO")
                 except Exception as b_exc:
                     inc = tracker.capture(
@@ -145,8 +169,7 @@ def main() -> None:
         if args.once:
             break
 
-        sleep_mins = max(5, int(cfg.cycle_interval_minutes or 15))
-        time.sleep(sleep_mins * 60)
+        time.sleep(compute_sleep_seconds(datetime.now(NY_TZ), cfg.cycle_interval_minutes))
 
 
 if __name__ == "__main__":

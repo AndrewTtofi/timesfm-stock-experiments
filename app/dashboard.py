@@ -553,7 +553,7 @@ def render_ask_and_query_tab(prepost: bool) -> None:
 
     chip_cols = st.columns(3)
     for i, (q_text, q_help) in enumerate(starter_questions):
-        if chip_cols[i % 3].button(q_text, use_container_width=True, help=q_help, key=f"chip_{i}"):
+        if chip_cols[i % 3].button(q_text, width="stretch", help=q_help, key=f"chip_{i}"):
             st.session_state["active_question"] = q_text
 
     q_col, btn_col = st.columns([4.5, 1.0])
@@ -570,7 +570,7 @@ def render_ask_and_query_tab(prepost: bool) -> None:
         ask_clicked = st.button(
             "Get Direct Answer",
             type="primary",
-            use_container_width=True,
+            width="stretch",
             help="Fetch fresh live market bars and run TimesFM 2.5 on your GPU to answer this question.",
         )
 
@@ -629,7 +629,7 @@ def render_ask_and_query_tab(prepost: bool) -> None:
                     history_bars=200 if ans.focus_interval == "1d" else 96,
                     show_trend_lines=True,
                 ),
-                use_container_width=True,
+                width="stretch",
             )
 
         if ans.scatter_df is not None and not ans.scatter_df.empty:
@@ -639,7 +639,7 @@ def render_ask_and_query_tab(prepost: bool) -> None:
             )
             st.plotly_chart(
                 risk_reward_scatter_chart(ans.scatter_df, ans.horizon_label),
-                use_container_width=True,
+                width="stretch",
             )
 
         if ans.table is not None and not ans.table.empty:
@@ -649,7 +649,7 @@ def render_ask_and_query_tab(prepost: bool) -> None:
             )
             st.dataframe(
                 ans.table,
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
                 column_config=column_help_config(list(ans.table.columns)),
             )
@@ -775,7 +775,7 @@ def render_ask_and_query_tab(prepost: bool) -> None:
             ]
             st.dataframe(
                 filtered[cols],
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
                 column_config=column_help_config(cols),
             )
@@ -835,7 +835,7 @@ def render_market_overview_tab(prepost: bool) -> None:
         with t1:
             st.caption(f"Fetched: **{now_utc}** · Horizon: **{preset['short_label']}** · Auto-refresh: **{refresh_opt}**")
         with t2:
-            if st.button("Refresh Now", use_container_width=True, key="ov_refresh_btn", help="Pull fresh live market bars from Yahoo Finance immediately."):
+            if st.button("Refresh Now", width="stretch", key="ov_refresh_btn", help="Pull fresh live market bars from Yahoo Finance immediately."):
                 st.rerun(scope="fragment")
 
         forecaster = get_cached_timesfm(max_context=512, max_horizon=128, infer_is_positive=False)
@@ -891,7 +891,7 @@ def render_market_overview_tab(prepost: bool) -> None:
             "Risk vs. Projected Return Map",
             "Compare every asset visually: LEFT = calmer/steadier, RIGHT = more volatile/bumpy; UP = stronger TimesFM projected return, DOWN = weaker projection. Hover over any dot for full details.",
         )
-        st.plotly_chart(risk_reward_scatter_chart(scan_df, str(preset["short_label"])), use_container_width=True)
+        st.plotly_chart(risk_reward_scatter_chart(scan_df, str(preset["short_label"])), width="stretch")
 
         section_title(
             "Side-by-Side Market Comparison Table",
@@ -904,7 +904,7 @@ def render_market_overview_tab(prepost: bool) -> None:
         ]
         st.dataframe(
             scan_df[cols].sort_values("Projected Move (%)", ascending=False),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             column_config=column_help_config(cols),
         )
@@ -1073,7 +1073,7 @@ def render_deep_dive_tab(prepost: bool) -> None:
                     history_bars=int(preset["history_bars"]),
                     show_trend_lines=show_trends,
                 ),
-                use_container_width=True,
+                width="stretch",
             )
 
             daily_df = df if preset["interval"] == "1d" else fetch_live_ohlcv(ticker, interval="1d", period="5y", auto_adjust=True)
@@ -1081,7 +1081,7 @@ def render_deep_dive_tab(prepost: bool) -> None:
                 "Market Behavior Diagnostics (Volatility & Pullbacks)",
                 "Left chart shows whether swings are currently calm or stormy compared to history. Right chart shows how deeply this asset has dipped below its highs and how fast it typically recovers.",
             )
-            st.plotly_chart(behavior_volatility_and_dip_chart(daily_df, ticker), use_container_width=True)
+            st.plotly_chart(behavior_volatility_and_dip_chart(daily_df, ticker), width="stretch")
 
             section_title(
                 "Historical Dollar Reality Check",
@@ -1138,7 +1138,7 @@ def render_deep_dive_tab(prepost: bool) -> None:
                     "Max unrealized dip",
                     help="Largest dollar drop from peak value you would have experienced on paper before recovery.",
                 )
-                st.plotly_chart(dollar_growth_chart(daily_df, ticker, float(invest_amt), years=int(years_back)), use_container_width=True)
+                st.plotly_chart(dollar_growth_chart(daily_df, ticker, float(invest_amt), years=int(years_back)), width="stretch")
         except Exception as exc:
             st.error(f"Could not analyze {ticker}: {exc}")
 
@@ -1169,33 +1169,33 @@ def render_scenario_studio_tab() -> None:
         "Click any portfolio template to pre-fill asset weights, and click any market stress preset to test calm bull markets, corrections, or sudden crashes.",
     )
     p_cols = st.columns(4)
-    if p_cols[0].button("Balanced 60/40 (SPY · TLT)", use_container_width=True, help="Classic balanced allocation: 60% S&P 500 stocks, 40% long-term US Treasury bonds."):
+    if p_cols[0].button("Balanced 60/40 (SPY · TLT)", width="stretch", help="Classic balanced allocation: 60% S&P 500 stocks, 40% long-term US Treasury bonds."):
         st.session_state["sc_portfolio_preset"] = {"SPY": 60, "TLT": 40}
         st.rerun()
-    if p_cols[1].button("All-Weather (SPY · TLT · GLD)", use_container_width=True, help="Diversified defensive mix: 50% stocks, 30% bonds, 20% gold hedge."):
+    if p_cols[1].button("All-Weather (SPY · TLT · GLD)", width="stretch", help="Diversified defensive mix: 50% stocks, 30% bonds, 20% gold hedge."):
         st.session_state["sc_portfolio_preset"] = {"SPY": 50, "TLT": 30, "GLD": 20}
         st.rerun()
-    if p_cols[2].button("Growth Tech (QQQ · MSFT · NVDA)", use_container_width=True, help="Higher-return, higher-volatility tech focus: 50% Nasdaq 100, 25% Microsoft, 25% Nvidia."):
+    if p_cols[2].button("Growth Tech (QQQ · MSFT · NVDA)", width="stretch", help="Higher-return, higher-volatility tech focus: 50% Nasdaq 100, 25% Microsoft, 25% Nvidia."):
         st.session_state["sc_portfolio_preset"] = {"QQQ": 50, "MSFT": 25, "NVDA": 25}
         st.rerun()
-    if p_cols[3].button("Core Index (100% SPY)", use_container_width=True, help="Pure US broad market benchmark: 100% S&P 500 ETF."):
+    if p_cols[3].button("Core Index (100% SPY)", width="stretch", help="Pure US broad market benchmark: 100% S&P 500 ETF."):
         st.session_state["sc_portfolio_preset"] = {"SPY": 100}
         st.rerun()
 
     s_cols = st.columns(5)
-    if s_cols[0].button("Base Case (Pure TimesFM)", use_container_width=True, help="No artificial shocks — uses TimesFM 2.5's raw forecast drift and calibrated volatility."):
+    if s_cols[0].button("Base Case (Pure TimesFM)", width="stretch", help="No artificial shocks — uses TimesFM 2.5's raw forecast drift and calibrated volatility."):
         st.session_state["sc_stress_params"] = {"drift": 0.0, "vol": 1.0, "shock": 0.0, "name": "Base Case (TimesFM)"}
         st.rerun()
-    if s_cols[1].button("Bull Tailwind (+10% / Calm)", use_container_width=True, help="Simulates a supportive market environment: +10% annualized drift boost and slightly calmer swings (0.85x vol)."):
+    if s_cols[1].button("Bull Tailwind (+10% / Calm)", width="stretch", help="Simulates a supportive market environment: +10% annualized drift boost and slightly calmer swings (0.85x vol)."):
         st.session_state["sc_stress_params"] = {"drift": 10.0, "vol": 0.85, "shock": 0.0, "name": "Bull Market Tailwind"}
         st.rerun()
-    if s_cols[2].button("Correction (-10% / 1.5x Vol)", use_container_width=True, help="Simulates a standard 10% market pullback on day 1 with elevated volatility (1.5x) and -5% drift headwind."):
+    if s_cols[2].button("Correction (-10% / 1.5x Vol)", width="stretch", help="Simulates a standard 10% market pullback on day 1 with elevated volatility (1.5x) and -5% drift headwind."):
         st.session_state["sc_stress_params"] = {"drift": -5.0, "vol": 1.5, "shock": -10.0, "name": "10% Market Correction"}
         st.rerun()
-    if s_cols[3].button("Crash Shock (-25% / 2.5x Vol)", use_container_width=True, help="Severe crisis stress test (like March 2020): immediate -25% shock with 2.5x turbulence."):
+    if s_cols[3].button("Crash Shock (-25% / 2.5x Vol)", width="stretch", help="Severe crisis stress test (like March 2020): immediate -25% shock with 2.5x turbulence."):
         st.session_state["sc_stress_params"] = {"drift": -10.0, "vol": 2.5, "shock": -25.0, "name": "Severe Crash Stress Test"}
         st.rerun()
-    if s_cols[4].button("High-Vol Chop (0% / 1.8x Vol)", use_container_width=True, help="Sideways whipsaw market: zero extra drift but 1.8x larger daily swings."):
+    if s_cols[4].button("High-Vol Chop (0% / 1.8x Vol)", width="stretch", help="Sideways whipsaw market: zero extra drift but 1.8x larger daily swings."):
         st.session_state["sc_stress_params"] = {"drift": 0.0, "vol": 1.8, "shock": 0.0, "name": "High-Volatility Chop"}
         st.rerun()
 
@@ -1237,7 +1237,7 @@ def render_scenario_studio_tab() -> None:
             with sq2:
                 st.write("")
                 st.write("")
-                do_search = st.button("Search Global", use_container_width=True, key="sc_global_search_btn")
+                do_search = st.button("Search Global", width="stretch", key="sc_global_search_btn")
 
             if do_search and search_q.strip():
                 st.session_state["sc_search_results"] = search_yahoo_symbols(search_q, max_results=8)
@@ -1252,7 +1252,7 @@ def render_scenario_studio_tab() -> None:
                     if r_col2.button(
                         "+ Add to Library",
                         key=f"add_sym_{item['symbol']}",
-                        use_container_width=True,
+                        width="stretch",
                         help=f"Save {item['symbol']} permanently to your asset library and include it in your portfolio.",
                     ):
                         save_custom_asset(item["symbol"], item["name"], category="My Custom Assets")
@@ -1365,15 +1365,15 @@ def render_scenario_studio_tab() -> None:
     run_sc = b1.button(
         "Simulate Scenario on GPU",
         type="primary",
-        use_container_width=True,
+        width="stretch",
         help="Run TimesFM 2.5 on your GPU and generate 1,500 correlated portfolio trajectories.",
     )
     save_sc = b2.button(
         "Simulate & Save to Comparison",
-        use_container_width=True,
+        width="stretch",
         help="Run this scenario and add it to the Saved Scenario Comparison board below so you can compare multiple portfolios or stress tests side by side.",
     )
-    if b3.button("Clear Saved", use_container_width=True, help="Remove all saved scenarios from the comparison board."):
+    if b3.button("Clear Saved", width="stretch", help="Remove all saved scenarios from the comparison board."):
         st.session_state["saved_scenarios"] = []
         st.session_state.pop("last_scenario_result", None)
         delete_persisted_keys(["saved_scenarios", "last_scenario_result"])
@@ -1501,7 +1501,7 @@ def render_scenario_studio_tab() -> None:
             "Projected Portfolio Outcome Cone",
             "Green line = median path. Inner blue band = middle 50% of outcomes (25th–75th pct). Outer band = 80% of outcomes (10th–90th pct). Dashed gray line = total dollars you contributed.",
         )
-        st.plotly_chart(scenario_fan_chart(res), use_container_width=True)
+        st.plotly_chart(scenario_fan_chart(res), width="stretch")
 
         if ohlcv_map:
             replay_df = historical_crisis_replay(res.weights, ohlcv_map, starting_capital=res.starting_capital)
@@ -1512,7 +1512,7 @@ def render_scenario_studio_tab() -> None:
                 )
                 st.dataframe(
                     replay_df,
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                     column_config=column_help_config(list(replay_df.columns)),
                 )
@@ -1524,7 +1524,7 @@ def render_scenario_studio_tab() -> None:
             f"Saved Scenario Comparison ({len(saved)} saved)",
             "Compare multiple portfolios or stress tests directly on the same chart. Error bars on the right show each scenario's 10th-to-90th percentile outcome range.",
         )
-        st.plotly_chart(compare_scenarios_chart(saved), use_container_width=True)
+        st.plotly_chart(compare_scenarios_chart(saved), width="stretch")
         comp_rows = [
             {
                 "Scenario": s.name,
@@ -1542,7 +1542,7 @@ def render_scenario_studio_tab() -> None:
         comp_df = pd.DataFrame(comp_rows)
         st.dataframe(
             comp_df,
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             column_config=column_help_config(list(comp_df.columns)),
         )
@@ -1634,7 +1634,7 @@ def render_track_record_tab() -> None:
         )
         st.plotly_chart(
             equity_and_drawdown_chart(preds, sel_ticker, strat_cfg, starting_dollars=float(invest_dollars)),
-            use_container_width=True,
+            width="stretch",
         )
 
         col_a, col_b = st.columns(2)
@@ -1643,7 +1643,7 @@ def render_track_record_tab() -> None:
                 "Forecast Range Honesty (Calibration)",
                 "The closer a model's curve hugs the dashed diagonal line, the more trustworthy its upside/downside probability bands are.",
             )
-            st.plotly_chart(quantile_calibration_chart(overall_df, sel_ticker), use_container_width=True)
+            st.plotly_chart(quantile_calibration_chart(overall_df, sel_ticker), width="stretch")
         with col_b:
             if not regime_df.empty:
                 section_title(
@@ -1652,13 +1652,13 @@ def render_track_record_tab() -> None:
                 )
                 st.plotly_chart(
                     regime_comparison_chart(regime_df, "ann_sharpe", "Risk-Adjusted Score (Sharpe) by Market Era"),
-                    use_container_width=True,
+                    width="stretch",
                 )
 
         with st.expander("Advanced Quant Metrics Table (MAE, RMSE, Spearman IC, Pinball Loss)"):
             st.dataframe(
                 overall_df,
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
                 column_config=column_help_config(list(overall_df.columns)),
             )

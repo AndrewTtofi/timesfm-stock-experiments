@@ -11,6 +11,7 @@ from src.markets.derivatives import FUTURES_DIRECTORY
 from src.trading.autopilot_state import AutopilotConfig, AutopilotStore
 from src.trading.derivatives_paper import DerivativesPaperJournal
 from src.trading.derivatives_planner import FUTURES_PLAN_SPECS
+from src.trading.live_tracker import estimate_option_spread_delta
 from src.trading.paper_broker import LocalPaperBroker
 
 _MICRO_MULT_BY_SYM: dict[str, float] = {
@@ -279,6 +280,7 @@ def replay_missed_stops_and_targets(
                 max_p = float(r["max_profit"]) if (r.get("max_profit") is not None and pd.notna(r["max_profit"])) else None
                 max_l = float(r["max_loss"]) if (r.get("max_loss") is not None and pd.notna(r["max_loss"])) else invested
                 dir_sign = 1.0 if direction == "BULLISH" else (-1.0 if direction == "BEARISH" else 0.0)
+                spread_delta = estimate_option_spread_delta(str(r.get("legs_summary") or ""), entry_spot)
 
                 for bar_ts, bar in bars.iterrows():
                     b_close = float(bar["close"])
@@ -287,7 +289,7 @@ def replay_missed_stops_and_targets(
 
                     est_pnl = 0.0
                     if dir_sign != 0.0 and entry_spot > 0:
-                        est_pnl = dir_sign * (b_close - entry_spot) * 0.35 * 100.0 * contracts
+                        est_pnl = dir_sign * (b_close - entry_spot) * spread_delta * 100.0 * contracts
                         est_pnl = max(est_pnl, -max_l)
                         if max_p is not None:
                             est_pnl = min(est_pnl, max_p)

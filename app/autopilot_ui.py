@@ -185,7 +185,7 @@ def render_autopilot_tab(
                     store.log_event("LIVE_ARM", f"LIVE trading ARMED by user (caps: ${cfg.max_live_order_dollars:,.0f}/order, ${cfg.max_live_daily_dollars:,.0f}/day).", severity="WARNING")
                     st.rerun()
             else:
-                if st.button("Disarm LIVE Trading (Back to Read-Only Safe Mode)", use_container_width=True, key="ap_disarm_btn"):
+                if st.button("Disarm LIVE Trading (Back to Read-Only Safe Mode)", width="stretch", key="ap_disarm_btn"):
                     cfg.live_trading_armed = False
                     save_autopilot_config(cfg)
                     store.log_event("LIVE_ARM", "LIVE trading disarmed by user.", severity="INFO")
@@ -245,7 +245,7 @@ def render_autopilot_tab(
         if st.button(
             "Run Autopilot Cycle Now (GPU)",
             type="primary",
-            use_container_width=True,
+            width="stretch",
             key="ap_run_now",
             help="Immediately runs a full autonomous scan: updates trailing stops, checks Options 50%/21-DTE & Futures stops, grades Prediction Ledger, evaluates VIX/Macro/News/Drift shields, and queues/executes TimesFM signals.",
         ):
@@ -275,7 +275,7 @@ def render_autopilot_tab(
         st.write("")
         if st.button(
             "Send Briefing to Discord",
-            use_container_width=True,
+            width="stretch",
             key="ap_discord_brief",
             help="Sends a rich Daily Briefing card (Market Shields, Stock/ETF Paper P&L, Options/Futures Book P&L, Prediction Ledger Scorecard) to your saved Discord webhook.",
         ):
@@ -429,7 +429,7 @@ def render_autopilot_tab(
 
         qa1, qa2 = st.columns([1.6, 3.4])
         all_lbl = "⚡ Approve All Pending (LIVE $)" if is_live else "✓ Approve All Pending (Demo Paper)"
-        if qa1.button(all_lbl, type="primary", use_container_width=True, disabled=(is_live and not cfg.live_trading_armed), key="ap_approve_all"):
+        if qa1.button(all_lbl, type="primary", width="stretch", disabled=(is_live and not cfg.live_trading_armed), key="ap_approve_all"):
             msgs = []
             for pid in pending_df["id"].tolist():
                 msgs.append(approve_proposal(int(pid), cfg=cfg, store=store))
@@ -505,14 +505,14 @@ def render_autopilot_tab(
                 st.write("")
                 approve_lbl = "⚡ Approve LIVE $" if is_live else "✓ Approve (Demo)"
                 approve_disabled = is_live and (not cfg.live_trading_armed)
-                if st.button(approve_lbl, type="primary", use_container_width=True, disabled=approve_disabled, key=f"ap_ok_{pid}"):
+                if st.button(approve_lbl, type="primary", width="stretch", disabled=approve_disabled, key=f"ap_ok_{pid}"):
                     try:
                         m = approve_proposal(pid, cfg=cfg, store=store)
                         st.success(m)
                         st.rerun()
                     except Exception as exc:
                         st.error(f"Approval failed: {exc}")
-                if st.button("✕ Skip / Reject", use_container_width=True, key=f"ap_no_{pid}"):
+                if st.button("✕ Skip / Reject", width="stretch", key=f"ap_no_{pid}"):
                     store.mark_proposal(pid, "REJECTED")
                     store.log_event("DECISION", f"User rejected proposal #{pid} ({act} {sym}).", severity="INFO")
                     st.rerun()
@@ -553,7 +553,7 @@ def render_autopilot_tab(
         en_disc = f3.checkbox("Send Discord Autopilot Alerts", value=cfg.send_discord_alerts, key="ap_en_disc")
         use_alp = f1.checkbox("Route to Alpaca Paper API", value=cfg.use_alpaca_paper, key="ap_use_alp", help="Send approved/auto stock orders to Alpaca Paper (with server-side bracket orders) instead of Local SQLite Paper.")
 
-        if st.button("Save Autopilot Guardrails", type="primary", use_container_width=True, key="ap_save_cfg"):
+        if st.button("Save Autopilot Guardrails", type="primary", width="stretch", key="ap_save_cfg"):
             cfg.universe = u_sel or cfg.universe
             cfg.daily_loss_limit_pct = d_loss
             cfg.max_drawdown_limit_pct = m_dd
@@ -595,7 +595,7 @@ def render_autopilot_tab(
         )
         if st.button(
             "🚨 ACTIVATE MASTER KILL-SWITCH",
-            use_container_width=True,
+            width="stretch",
             disabled=not confirm_ks,
             key="ap_ks_trigger",
         ):
@@ -633,7 +633,7 @@ def render_autopilot_tab(
             k_finn = st.text_input("Finnhub Real-Time API Key (Free Tier)", value=cur_k["finnhub_api_key"], type="password", key="bk_finn")
 
             kb1, kb2 = st.columns(2)
-            if kb1.button("Save All Keys Locally", type="primary", use_container_width=True, key="bk_save"):
+            if kb1.button("Save All Keys Locally", type="primary", width="stretch", key="bk_save"):
                 save_broker_keys(
                     alpaca_demo_api_key=k_demo_id,
                     alpaca_demo_secret_key=k_demo_sec,
@@ -645,7 +645,7 @@ def render_autopilot_tab(
                 )
                 st.success("Saved DEMO & LIVE keys locally in gitignored data/broker_keys.json!")
                 st.rerun()
-            if kb2.button("Test Active Connection", use_container_width=True, key="bk_test"):
+            if kb2.button("Test Active Connection", width="stretch", key="bk_test"):
                 try:
                     info = get_alpaca_account_info(cfg.account_mode)
                     st.success(f"Connected to Alpaca {cfg.account_mode}! Equity: ${info['equity']:,.2f} · Cash: ${info['cash']:,.2f}")
@@ -671,7 +671,7 @@ def render_autopilot_tab(
         horizontal=True,
         key="ap_bug_filter",
     )
-    if sys_health["open_count"] > 0 and bf2.button("✓ Mark All Open Resolved", use_container_width=True, key="ap_resolve_all_bugs"):
+    if sys_health["open_count"] > 0 and bf2.button("✓ Mark All Open Resolved", width="stretch", key="ap_resolve_all_bugs"):
         n_res = tracker.resolve_all_open("Bulk marked resolved from Dashboard")
         st.success(f"Marked {n_res} open incident(s) as resolved.")
         st.rerun()
@@ -713,7 +713,7 @@ def render_autopilot_tab(
             with ic_r:
                 st.write("")
                 if st_s == "OPEN":
-                    if st.button("✓ Resolve", use_container_width=True, key=f"ap_res_inc_{iid}"):
+                    if st.button("✓ Resolve", width="stretch", key=f"ap_res_inc_{iid}"):
                         tracker.resolve_incident(iid, "Marked resolved in Dashboard")
                         st.rerun()
                 else:
@@ -739,7 +739,7 @@ def render_autopilot_tab(
     else:
         st.dataframe(
             ev_df[["id", "timestamp", "severity", "category", "message"]],
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             column_config={
                 "id": st.column_config.NumberColumn("ID", format="%d"),

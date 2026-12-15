@@ -479,7 +479,7 @@ def test_autopilot_cycle_outputs_for_every_scenario(tmp_path: Path, monkeypatch)
     monkeypatch.setattr(ae, "evaluate_vix_regime", lambda: VixRegimeReport(15.0, 4.0, "CALM_BULL", 1.0, "calm"))
     monkeypatch.setattr(ae, "evaluate_macro_calendar_shield", lambda: MacroShieldReport("CLEAR", 1.0, [], "clear"))
     monkeypatch.setattr(ae, "evaluate_model_drift_guard", lambda _led: DriftGuardReport("HEALTHY", 20, 60.0, 80.0, 1.0, "ok"))
-    monkeypatch.setattr(ae, "save_autopilot_config", lambda _c: None)
+    monkeypatch.setattr(ae, "save_autopilot_config", lambda *_a, **_kw: None)
     monkeypatch.setattr(ae, "get_alpaca_account_info", lambda _m: {"equity": 100_000.0, "day_pnl_pct": 0.0, "positions": []})
     monkeypatch.setattr(ae, "get_alpaca_open_orders", lambda _m: [])
 
@@ -769,4 +769,183 @@ def test_incident_tracker_deduplicates_throttles_redacts_and_resolves(tmp_path: 
     h_after = tracker.get_health_summary(hours=24)
     assert h_after["status"] == "HEALTHY"
     assert h_after["open_count"] == 0
+
+
+def test_alpaca_circuit_breakers_hwm_trailing_stops_and_kill_switch(tmp_path: Path, monkeypatch) -> None:
+    import src.trading.autopilot_engine as ae
+    from src.trading.market_shields import DriftGuardReport, MacroShieldReport, VixRegimeReport
+
+    bk = LocalPaperBroker(db_path=tmp_path / "paper.db", default_cash=10_000.0)
+    dj = DerivativesPaperJournal(db_path=tmp_path / "deriv.db")
+    led = LivePredictionLedger(db_path=tmp_path / "led.db")
+    st = AutopilotStore(db_path=tmp_path / "ap.db")
+
+    monkeypatch.setattr(ae, "evaluate_vix_regime", lambda: VixRegimeReport(15.0, 4.0, "CALM_BULL", 1.0, "calm"))
+    monkeypatch.setattr(ae, "evaluate_macro_calendar_shield", lambda: MacroShieldReport("CLEAR", 1.0, [], "clear"))
+    monkeypatch.setattr(ae, "evaluate_model_drift_guard", lambda _led: DriftGuardReport("HEALTHY", 20, 60.0, 80.0, 1.0, "ok"))
+    monkeypatch.setattr(ae, "save_autopilot_config", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ae, "get_alpaca_market_clock", lambda _m: {"is_open": True, "next_open": ""})
+    monkeypatch.setattr(ae, "get_alpaca_open_orders", lambda _m: [])
+    monkeypatch.setattr(ae, "replay_missed_stops_and_targets", lambda *a, **kw: type("R", (), {"trailing_stops_ratcheted": 0, "stock_stops_filled": 0, "stock_targets_filled": 0, "deriv_closed": 0, "events": []})())
+    monkeypatch.setattr(ae, "_manage_open_derivatives_positions", lambda *a, **kw: (0, []))
+    monkeypatch.setattr(ae, "generate_trade_suggestions", lambda **kw: ([], []))
+
+    # 1. Seed high-water mark at $100k, then drop Alpaca equity to $89k (-11% drawdown -> trips -10% kill-switch!)
+    hist_before = len(bk.get_equity_history())
+    st.record_broker_equity_drawdown("DEMO", 100_000.0)
+    monkeypatch.setattr(
+        ae,
+        "get_alpaca_account_info",
+        lambda _m: {"equity": 89_000.0, "day_pnl_pct": -0.5, "positions": []},
+    )
+    cfg = AutopilotConfig(mode="FULL_AUTO_PAPER", use_alpaca_paper=True, send_discord_alerts=False, max_drawdown_limit_pct=10.0)
+    res_dd = ae.run_autopilot_cycle(forecaster=None, cfg=cfg, broker=bk, journal=dj, ledger=led, store=st)
+    assert res_dd.circuit_breaker_tripped is True
+    assert "Max drawdown" in res_dd.summary
+    # Local Paper must NOT append new flat $10k history rows when Alpaca is active
+    assert len(bk.get_equity_history()) == hist_before
+
+    # 2. Winning Alpaca position triggers trailing stop ratchet during market hours
+    st2 = AutopilotStore(db_path=tmp_path / "ap2.db")
+    monkeypatch.setattr(
+        ae,
+        "get_alpaca_account_info",
+        lambda _m: {
+            "equity": 102_000.0,
+            "day_pnl_pct": 1.0,
+            "positions": [{"symbol": "AAPL", "qty": "10", "avg_entry_price": "200.0", "current_price": "220.0", "market_value": "2200.0"}],
+        },
+    )
+    ratchet_calls: list[tuple[str, float]] = []
+    monkeypatch.setattr(
+        ae,
+        "ratchet_alpaca_trailing_stop",
+        lambda **kw: (ratchet_calls.append((kw["ticker"], kw["candidate_stop"])), (True, "Alpaca trailing stop ratcheted UP"))[1],
+    )
+    cfg2 = AutopilotConfig(mode="FULL_AUTO_PAPER", use_alpaca_paper=True, send_discord_alerts=False, trailing_stop_pct=4.0)
+    res_tr = ae.run_autopilot_cycle(forecaster=None, cfg=cfg2, broker=bk, journal=dj, ledger=led, store=st2)
+    assert res_tr.trailing_stops_updated == 1
+    assert ratchet_calls == [("AAPL", 211.2)]
+
+    # 3. Master Kill-Switch flattens Alpaca Paper (DEMO) when use_alpaca_paper=True
+    cfg_path = tmp_path / "ks_cfg.json"
+    save_autopilot_config(AutopilotConfig(mode="FULL_AUTO_PAPER", use_alpaca_paper=True, send_discord_alerts=False), cfg_path)
+    monkeypatch.setattr(ae, "load_broker_keys", lambda: {"alpaca_demo_api_key": "PK", "alpaca_demo_secret_key": "SK", "alpaca_live_api_key": "", "alpaca_live_secret_key": ""})
+    flattened: list[tuple[str, bool]] = []
+    monkeypatch.setattr(
+        ae,
+        "emergency_cancel_and_flatten_alpaca",
+        lambda mode, close_positions=True: (flattened.append((mode, close_positions)), [f"Alpaca {mode}: flattened"])[1],
+    )
+    acts = trigger_master_kill_switch(flatten_all_positions=True, cfg_path=cfg_path, broker=bk, journal=dj, store=st2)
+    assert flattened == [("DEMO", True)]
+    assert any("Alpaca DEMO" in a for a in acts)
+
+
+def test_signal_blocks_negative_forecast_buys_and_respects_hysteresis(monkeypatch) -> None:
+    import numpy as np
+    import pandas as pd
+    import src.trading.signals as sig_mod
+
+    # Synthetic steady uptrend series (so trend_pts=40, mom_pts=15, vol_pts=10 -> would have scored >= 65 before fix!)
+    dates = pd.bdate_range("2024-01-02", periods=260)
+    prices = np.linspace(100.0, 140.0, len(dates))
+    df = pd.DataFrame({"open": prices, "high": prices * 1.01, "low": prices * 0.99, "close": prices, "volume": 1e6}, index=dates)
+    monkeypatch.setattr(sig_mod, "fetch_live_ohlcv", lambda *_a, **_kw: df)
+
+    class _FakeFC:
+        def __init__(self, daily_ret: float) -> None:
+            self.daily_ret = daily_ret
+
+        def predict_batch(self, contexts, horizon):
+            n = len(contexts)
+            pt = np.full((n, horizon), self.daily_ret, dtype=np.float32)
+            qs = np.zeros((n, horizon, 9), dtype=np.float32)
+            qs[:, :, 0] = self.daily_ret - 0.008
+            qs[:, :, 4] = self.daily_ret
+            qs[:, :, 8] = self.daily_ret + 0.008
+            return type("FC", (), {"point": pt, "quantiles": qs})()
+
+    # 1. Unheld ticker with NEGATIVE TimesFM forecast (-2%) must NOT BUY!
+    sigs_neg, _ = sig_mod.generate_trade_suggestions(
+        tickers=["AAPL"],
+        forecaster=_FakeFC(-0.001),
+        portfolio_equity=100_000.0,
+        current_positions={},
+        horizon_days=20,
+        check_earnings=False,
+    )
+    assert sigs_neg[0].projected_move_pct < 0
+    assert sigs_neg[0].action == "HOLD"
+    assert sigs_neg[0].target_weight_pct == 0.0
+
+    # 2. Already-held ticker with slightly negative forecast & score >= 45 stays HOLD (no ADD, no whipsaw SELL!)
+    sigs_hold, _ = sig_mod.generate_trade_suggestions(
+        tickers=["AAPL"],
+        forecaster=_FakeFC(-0.0005),
+        portfolio_equity=100_000.0,
+        current_positions={"AAPL": {"shares": 50.0}},
+        horizon_days=20,
+        check_earnings=False,
+    )
+    assert sigs_hold[0].action == "HOLD"
+    assert sigs_hold[0].raw_lo10_price > 0
+    assert sigs_hold[0].raw_hi90_price > sigs_hold[0].raw_lo10_price
+
+
+def test_parallel_challenge_closed_derivatives_report_zero_invested(tmp_path: Path) -> None:
+    from src.trading.parallel_challenges import ParallelChallengeStore, evaluate_all_challenges
+
+    store = ParallelChallengeStore(db_path=tmp_path / "par_closed.db")
+    journal = DerivativesPaperJournal(db_path=tmp_path / "deriv_closed.db")
+    oid = journal.open_position("Options", "Opt", "MSFT", "Bear Call Spread (Credit)", "Bearish", "Short $460C/Long $465C", "2027-01-15", 1, 455.0, 317.5, 182.5, 317.5, 490.0, 420.0, "rule")
+    journal.close_position(oid, exit_spot=461.0, realized_pnl=-76.59)
+    store.create_challenge(
+        name="Options All Closed",
+        asset_class="OPTIONS",
+        tracking_mode="DERIV_IDS",
+        discord_channel="options",
+        duration_days=45,
+        initial_capital=1_000.0,
+        cash_reserve=682.5,
+        benchmark_ticker="SPY",
+        benchmark_start_price=700.0,
+        deriv_ids=[oid],
+        start_date_override="2026-12-09",
+    )
+    ev = evaluate_all_challenges(store=store, journal=journal, today_override=date(2026, 12, 15), price_cache={"SPY": 700.0, "MSFT": 461.0})[0]
+    assert ev.invested_value == 0.0
+    assert abs(ev.current_value - 923.41) < 1e-6
+    assert abs(ev.cash_value - 923.41) < 1e-6
+
+
+def test_scheduler_briefing_catchup_and_overnight_throttle() -> None:
+    from zoneinfo import ZoneInfo
+    from scripts.trade_scheduler import compute_sleep_seconds, should_send_briefing
+
+    ny = ZoneInfo("America/New_York")
+    # Late boot at 10:36 ET on Monday still catches up Morning Briefing if unsent
+    late_mon = datetime(2026, 12, 14, 10, 36, tzinfo=ny)
+    assert should_send_briefing(late_mon, "", "morning") is True
+    # Already sent today -> False (prevents duplicates on restart)
+    assert should_send_briefing(late_mon, "2026-12-14", "morning") is False
+    # Weekend -> never sends
+    sat = datetime(2026, 12, 12, 9, 30, tzinfo=ny)
+    assert should_send_briefing(sat, "", "morning") is False
+    # Market hours -> 15m; overnight -> 60m; pre-market 08:50 ET -> caps wake before 09:15 ET
+    assert compute_sleep_seconds(late_mon, 15) == 900
+    assert compute_sleep_seconds(datetime(2026, 12, 14, 22, 0, tzinfo=ny), 15) == 3600
+    assert compute_sleep_seconds(datetime(2026, 12, 14, 8, 50, tzinfo=ny), 15) == 25 * 60
+
+
+def test_incident_health_summary_returns_latest_open_title(tmp_path: Path) -> None:
+    from src.trading.incident_tracker import IncidentTracker
+
+    tr = IncidentTracker(db_path=tmp_path / "inc.db", jsonl_path=tmp_path / "inc.jsonl")
+    tr.capture("alpaca_sync", RuntimeError("older sync issue"), send_discord=False)
+    tr.capture("broker_order", RuntimeError("insufficient buying power"), ticker="NVDA", send_discord=False)
+    h = tr.get_health_summary(hours=24)
+    assert h["open_count"] == 2
+    assert "NVDA" in h["latest_title"]
+
 

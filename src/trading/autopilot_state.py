@@ -47,6 +47,7 @@ class AutopilotConfig:
     use_alpaca_paper: bool = False
     send_discord_alerts: bool = True
     cycle_interval_minutes: int = 15
+    min_hold_hours: float = 12.0  # Anti-whipsaw cooldown before flipping a freshly traded ticker
 
     def __post_init__(self) -> None:
         if self.universe is None:
@@ -123,6 +124,11 @@ class AutopilotStore:
                     side TEXT NOT NULL,
                     notional_dollars REAL NOT NULL,
                     broker_order_id TEXT
+                );
+                CREATE TABLE IF NOT EXISTS kv_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
                 );
                 """
             )
@@ -267,3 +273,79 @@ class AutopilotStore:
                 (today_s,),
             ).fetchone()
         return float(row["total"]) if row else 0.0
+
+    def get_state(self, key: str, default: str = "") -> str:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM kv_state WHERE key = ?", (key,)).fetchone()
+        return str(row["value"]) if row else default
+
+    def set_state(self, key: str, value: str) -> None:
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO kv_state (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (key, str(value), now),
+            )
+
+    def record_broker_equity_drawdown(self, account_mode: str, equity: float) -> tuple[float, float]:
+        """Track persistent high-water mark for a broker account and return (hwm, drawdown_pct <= 0)."""
+        eq = float(equity)
+        if eq <= 0:
+            return 0.0, 0.0
+        hwm_key = f"broker_hwm_{account_mode.strip().upper()}"
+        prev_raw = self.get_state(hwm_key, "")
+        try:
+            prev_hwm = float(prev_raw) if prev_raw else 0.0
+        except ValueError:
+            prev_hwm = 0.0
+        hwm = max(prev_hwm, eq)
+        if hwm != prev_hwm:
+            self.set_state(hwm_key, f"{hwm:.4f}")
+        dd_pct = ((eq / hwm) - 1.0) * 100.0 if hwm > 0 else 0.0
+        return round(hwm, 2), round(min(dd_pct, 0.0), 2)
+
+    def get_last_trade_timestamp(
+        self,
+        ticker: str,
+        account_mode: str = "DEMO",
+        side: str | None = None,
+    ) -> datetime | None:
+        """Return UTC timestamp of the most recent recorded broker execution for a ticker."""
+        sym = ticker.strip().upper()
+        mode_u = account_mode.strip().upper()
+        with self._connect() as conn:
+            if side:
+                row = conn.execute(
+                    """
+                    SELECT timestamp FROM live_order_ledger
+                    WHERE ticker = ? AND account_mode = ? AND side = ?
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (sym, mode_u, side.strip().upper()),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT timestamp FROM live_order_ledger
+                    WHERE ticker = ? AND account_mode = ?
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (sym, mode_u),
+                ).fetchone()
+        if not row:
+            return None
+        ts_s = str(row["timestamp"] or "").strip()
+        for fmt in ("%Y-%m-%d %H:%M:%S UTC", "%Y-%m-%d %H:%M UTC"):
+            try:
+                return datetime.strptime(ts_s, fmt).replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+        try:
+            dt = datetime.fromisoformat(ts_s)
+            return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            return None

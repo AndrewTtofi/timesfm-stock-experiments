@@ -149,7 +149,7 @@ def render_significance_section(
         "Uncertainty Verdict": st.column_config.Column("Uncertainty Verdict", help="Plain-English statistical verdict on probabilistic range accuracy (10%–90% quantiles)."),
         "Point RMSE Verdict": st.column_config.Column("Point RMSE Verdict", help="Plain-English statistical verdict on point-return forecast error."),
     }
-    st.dataframe(sig_df, use_container_width=True, hide_index=True, column_config=sig_cfg)
+    st.dataframe(sig_df, width="stretch", hide_index=True, column_config=sig_cfg)
 
 
 def render_portfolio_benchmark_section(
@@ -260,10 +260,10 @@ def render_portfolio_benchmark_section(
             "Sharpe Diff vs SPY": st.column_config.NumberColumn("Sharpe Diff vs SPY", format="%+.3f", help="Portfolio Sharpe minus 100% SPY Sharpe."),
             "Sharpe p-value": st.column_config.NumberColumn("Sharpe p-value", format="%.4f", help="Block-bootstrap p-value testing if Sharpe differs significantly from SPY (p < 0.05 = statistically significant)."),
         }
-        st.dataframe(pb_res.summary, use_container_width=True, hide_index=True, column_config=pb_cfg)
-        st.plotly_chart(_portfolio_curves_chart(pb_res.daily_curves, starting_dollars=10_000.0), use_container_width=True)
+        st.dataframe(pb_res.summary, width="stretch", hide_index=True, column_config=pb_cfg)
+        st.plotly_chart(_portfolio_curves_chart(pb_res.daily_curves, starting_dollars=10_000.0), width="stretch")
         if not pb_res.weights_history.empty:
-            st.plotly_chart(_weights_area_chart(pb_res.weights_history), use_container_width=True)
+            st.plotly_chart(_weights_area_chart(pb_res.weights_history), width="stretch")
 
 
 def render_live_prediction_ledger_section(
@@ -288,7 +288,7 @@ def render_live_prediction_ledger_section(
         st.write("")
         if st.button(
             "Grade Matured Predictions",
-            use_container_width=True,
+            width="stretch",
             help="Checks every PENDING forecast whose target date has arrived and grades it against actual Yahoo Finance prices.",
         ):
             n_g = ledger.grade_due_predictions()
@@ -308,7 +308,7 @@ def render_live_prediction_ledger_section(
     with l3:
         st.write("")
         st.write("")
-        if st.button("Log Live Predictions Now", type="primary", use_container_width=True, help="Runs TimesFM 2.5 on your GPU and timestamps irreversible forward forecasts in data/prediction_ledger.db."):
+        if st.button("Log Live Predictions Now", type="primary", width="stretch", help="Runs TimesFM 2.5 on your GPU and timestamps irreversible forward forecasts in data/prediction_ledger.db."):
             syms = [s.strip().upper() for s in log_syms.split(",") if s.strip()]
             forecaster = get_forecaster_fn()
             logged = 0
@@ -356,6 +356,6 @@ def render_live_prediction_ledger_section(
             "direction_correct": st.column_config.CheckboxColumn("Dir OK", help="Checked if predicted up/down direction matched reality."),
             "inside_80_band": st.column_config.CheckboxColumn("In 80% Band", help="Checked if actual price landed inside TimesFM's 10%–90% band."),
         }
-        st.dataframe(df_ledger, use_container_width=True, hide_index=True, column_config=l_cfg)
+        st.dataframe(df_ledger, width="stretch", hide_index=True, column_config=l_cfg)
     else:
         st.info("No live predictions logged yet — click **Log Live Predictions Now** above (or run the scheduler) to start tracking real-world forward accuracy.")

@@ -29,6 +29,9 @@ CHANNEL_PERSONAS: dict[str, tuple[str, str]] = {
     "prediction_ledger": ("Sentinel AI · Prediction Ledger", "sentinel_ledger.png"),
     "backtests": ("Sentinel AI · Backtest Lab", "sentinel_backtests.png"),
     "portfolio": ("Sentinel AI · Portfolio Benchmarks", "sentinel_portfolio.png"),
+    "code_updates": ("Sentinel AI · Code Updates", "sentinel_code_updates.png"),
+    "bug_reports": ("Sentinel AI · Bug Fixes", "sentinel_bug_reports.png"),
+    "system_bugs": ("Sentinel AI · Bug Watch", "sentinel_system_bugs.png"),
 }
 
 

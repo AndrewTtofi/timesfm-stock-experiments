@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 
@@ -301,3 +302,50 @@ def test_autopilot_discord_clearly_distinguishes_opened_vs_closed_and_ideas(tmp_
     txt4 = sent[0]["content"]
     assert "NOT Opened Yet" in txt4
     assert "IDEA:OPEN" in txt4
+
+
+def test_code_updates_and_bug_reports_channel_dispatch(tmp_path: Path, monkeypatch) -> None:
+    import src.trading.alerts as alerts
+
+    cfg = tmp_path / "alert_settings.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "discord_webhook_url": "https://discord.com/api/webhooks/default",
+                "channel_webhooks": {
+                    "code_updates": "https://discord.com/api/webhooks/code_upd",
+                    "bug_reports": "https://discord.com/api/webhooks/bug_rep",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(alerts, "ALERT_SETTINGS_PATH", cfg)
+
+    posted: list[tuple[str, dict]] = []
+
+    class _Resp:
+        def raise_for_status(self) -> None:
+            return None
+
+    monkeypatch.setattr(alerts.requests, "post", lambda url, json=None, **kw: (posted.append((url, json)), _Resp())[1])
+
+    alerts.send_code_update(
+        title="Alpaca Risk Guards",
+        summary="Wired live drawdown guards.",
+        changes=[("Autopilot", "Alpaca HWM", "Protects live paper equity")],
+        commit_sha="abcdef1234",
+        tests_note="55/55 pytest passed",
+    )
+    alerts.send_bug_fix_update(
+        title="Signal & Accounting Fixes",
+        summary="Fixed negative-forecast buys & closed options cash.",
+        fixes=[("HIGH", "Signals", "Bought on negative forecast", "Required proj_pct > 0")],
+        commit_sha="abcdef1234",
+    )
+    assert len(posted) == 2
+    assert posted[0][0] == "https://discord.com/api/webhooks/code_upd"
+    assert "Code Update · Alpaca Risk Guards" in posted[0][1]["content"]
+    assert posted[1][0] == "https://discord.com/api/webhooks/bug_rep"
+    assert "Bug Fix Report · Signal & Accounting Fixes" in posted[1][1]["content"]
+

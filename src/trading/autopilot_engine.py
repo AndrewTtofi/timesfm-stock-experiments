@@ -34,6 +34,7 @@ from src.trading.broker_bridge import (
     get_alpaca_market_clock,
     get_alpaca_open_orders,
     load_broker_keys,
+    ratchet_alpaca_trailing_stop,
     submit_alpaca_order,
 )
 from src.trading.challenge import compute_live_challenge_status
@@ -402,7 +403,7 @@ def trigger_master_kill_switch(
     if cancelled:
         actions.append(f"Cancelled {cancelled} pending Co-Pilot proposal(s).")
 
-    # If LIVE Alpaca keys were active, also cancel open live broker orders (and flatten if requested)
+    # If LIVE or Alpaca Paper keys are active, also cancel open broker orders (and flatten if requested)
     if was_live:
         keys = load_broker_keys()
         if keys["alpaca_live_api_key"] and keys["alpaca_live_secret_key"]:
@@ -410,6 +411,13 @@ def trigger_master_kill_switch(
                 actions.extend(emergency_cancel_and_flatten_alpaca("LIVE", close_positions=flatten_all_positions))
             except Exception as exc:
                 actions.append(f"Alpaca LIVE cancel error: {exc}")
+    elif cfg.use_alpaca_paper:
+        keys = load_broker_keys()
+        if keys["alpaca_demo_api_key"] and keys["alpaca_demo_secret_key"]:
+            try:
+                actions.extend(emergency_cancel_and_flatten_alpaca("DEMO", close_positions=flatten_all_positions))
+            except Exception as exc:
+                actions.append(f"Alpaca DEMO cancel error: {exc}")
 
     if flatten_all_positions:
         # 1. Flatten all open Stock/ETF Paper positions
@@ -919,7 +927,48 @@ def run_autopilot_cycle(
             )
             st_db.log_event("ERROR", f"Offline stop replay error (#INC-{inc.id}): {exc}", severity="WARNING")
 
-    # 3. Monitor open Stock/ETF positions (Trailing Stops + Hard Stops + Circuit Breakers)
+    # 3. Sync active broker state (Alpaca Paper/Live OR Local SQLite Paper) + Trailing Stops
+    use_alpaca = c.account_mode.upper() == "LIVE" or c.use_alpaca_paper
+    alp_info: dict[str, object] | None = None
+    alp_open_orders: list[dict[str, object]] = []
+    pending_buy_syms: set[str] = set()
+    pending_sell_syms: set[str] = set()
+    alpaca_open_orders_ok = True
+
+    if use_alpaca:
+        try:
+            alp_info = get_alpaca_account_info(c.account_mode.upper())
+        except Exception as exc:
+            inc = tracker.capture(
+                "alpaca_sync",
+                exc,
+                severity="WARNING",
+                context={"stage": "account_info", "account_mode": c.account_mode},
+                send_discord=c.send_discord_alerts,
+                alert_fn=send_alert_message,
+            )
+            st_db.log_event("ERROR", f"Alpaca account sync error (#INC-{inc.id}): {exc}", severity="WARNING")
+        if market_is_open:
+            try:
+                alp_open_orders = get_alpaca_open_orders(c.account_mode.upper())
+                pending_buy_syms, pending_sell_syms = extract_pending_order_symbols(alp_open_orders)
+            except Exception as exc:
+                # Fail closed on auto-execution if we cannot verify pending broker orders
+                alpaca_open_orders_ok = False
+                res.execution_errors += 1
+                inc = tracker.capture(
+                    "alpaca_sync",
+                    exc,
+                    severity="ERROR",
+                    context={"stage": "open_orders", "account_mode": c.account_mode},
+                    send_discord=False,
+                )
+                err_msg = f"Could not read Alpaca open orders (#INC-{inc.id}: {exc}); skipping auto-execution this cycle to prevent duplicate orders."
+                res.actions_taken.append(err_msg)
+                res.error_details.append(f"[#INC-{inc.id}] {inc.title}: {exc}")
+                st_db.log_event("ERROR", err_msg, severity="WARNING")
+
+    # Local SQLite Stock/ETF trailing stops & hard stops (always check if any local positions exist)
     pos_raw = bk.get_positions_raw()
     price_cache: dict[str, float] = {}
     for sym, pos in pos_raw.items():
@@ -937,7 +986,7 @@ def run_autopilot_cycle(
                 res.action_rows.append(["TRAIL UP", sym, "—", f"${live_p:,.2f}", f"Stop ${cur_stop:,.2f}->${candidate_stop:,.2f}"])
                 st_db.log_event("TRAILING_STOP", msg, severity="INFO")
 
-    # Trigger any hit stop-losses or take-profits
+    # Trigger any hit Local Paper stop-losses or take-profits
     if price_cache:
         triggered = bk.check_and_trigger_stops(price_cache, fee_bps=c.fee_bps + c.slippage_bps)
         for t_msg in triggered:
@@ -946,6 +995,33 @@ def run_autopilot_cycle(
             res.action_rows.append(["CLOSED", "—", "—", "—", t_msg])
             st_db.log_event("AUTO_EXIT", t_msg, severity="WARNING")
 
+    # Ratchet Alpaca server-side trailing stops on winning positions during market hours
+    if use_alpaca and alp_info is not None and alpaca_open_orders_ok and market_is_open and c.trailing_stop_pct > 0:
+        for p in alp_info.get("positions", []):
+            sym = str(p.get("symbol") or "").strip().upper()
+            avg_c = float(p.get("avg_entry_price") or 0.0)
+            live_p = float(p.get("current_price") or 0.0)
+            held_q = float(p.get("qty") or 0.0)
+            if not sym or sym == "SGOV" or held_q <= 1e-8 or live_p <= avg_c or avg_c <= 0:
+                continue
+            cand_stop = round(live_p * (1.0 - c.trailing_stop_pct / 100.0), 2)
+            try:
+                did_update, trail_msg = ratchet_alpaca_trailing_stop(
+                    ticker=sym,
+                    held_qty=held_q,
+                    live_price=live_p,
+                    candidate_stop=cand_stop,
+                    open_orders=alp_open_orders,
+                    account_mode=c.account_mode.upper(),
+                )
+                if did_update and trail_msg:
+                    res.trailing_stops_updated += 1
+                    res.actions_taken.append(trail_msg)
+                    res.action_rows.append(["TRAIL UP", sym, "—", f"${live_p:,.2f}", f"Alpaca stop -> ${cand_stop:,.2f}"])
+                    st_db.log_event("TRAILING_STOP", trail_msg, severity="INFO")
+            except Exception as exc:
+                st_db.log_event("TRAILING_STOP", f"Alpaca trailing stop skip for {sym}: {exc}", severity="WARNING")
+
     # 4. Monitor open Options & Futures Paper positions (50% profit, 45% stop, 21 DTE, bracket stops)
     d_exits, d_notes = _manage_open_derivatives_positions(c, dj, st_db, price_cache)
     res.deriv_exits_triggered += d_exits
@@ -953,11 +1029,20 @@ def run_autopilot_cycle(
     for dn in d_notes:
         res.action_rows.append(["CLOSED", "—", "—", "—", dn])
 
-    # 5. Check Daily Loss & Max Drawdown Circuit-Breakers
-    snap = bk.get_snapshot(price_cache, record_history=True)
-    if snap.daily_pnl_pct <= -abs(c.daily_loss_limit_pct):
+    # 5. Check Daily Loss & Max Drawdown Circuit-Breakers against the ACTIVE account (Alpaca AND Local Paper worst-case)
+    snap = bk.get_snapshot(price_cache, record_history=not use_alpaca)
+    active_daily_pnl_pct = float(snap.daily_pnl_pct)
+    active_drawdown_pct = float(snap.drawdown_pct)
+    if use_alpaca and alp_info is not None and float(alp_info.get("equity") or 0.0) > 0:
+        alp_eq = float(alp_info["equity"])
+        alp_day_pnl = float(alp_info.get("day_pnl_pct") or 0.0)
+        _hwm, alp_dd_pct = st_db.record_broker_equity_drawdown(c.account_mode.upper(), alp_eq)
+        active_daily_pnl_pct = min(active_daily_pnl_pct, alp_day_pnl)
+        active_drawdown_pct = min(active_drawdown_pct, alp_dd_pct)
+
+    if active_daily_pnl_pct <= -abs(c.daily_loss_limit_pct):
         c.kill_switch_active = True
-        c.kill_switch_reason = f"Daily loss circuit-breaker hit ({snap.daily_pnl_pct:.2f}% ≤ -{c.daily_loss_limit_pct:.1f}%)"
+        c.kill_switch_reason = f"Daily loss circuit-breaker hit ({active_daily_pnl_pct:.2f}% ≤ -{c.daily_loss_limit_pct:.1f}%)"
         c.mode = "PAUSED"
         save_autopilot_config(c)
         res.kill_switch_active = True
@@ -968,9 +1053,9 @@ def run_autopilot_cycle(
         st_db.log_event("CIRCUIT_BREAKER", msg, severity="CRITICAL")
         return _finalize_and_report_cycle(res, c, st_db, note=msg)
 
-    if snap.drawdown_pct <= -abs(c.max_drawdown_limit_pct):
+    if active_drawdown_pct <= -abs(c.max_drawdown_limit_pct):
         c.kill_switch_active = True
-        c.kill_switch_reason = f"Max drawdown kill-switch hit ({snap.drawdown_pct:.2f}% ≤ -{c.max_drawdown_limit_pct:.1f}%)"
+        c.kill_switch_reason = f"Max drawdown kill-switch hit ({active_drawdown_pct:.2f}% ≤ -{c.max_drawdown_limit_pct:.1f}%)"
         c.mode = "PAUSED"
         save_autopilot_config(c)
         res.kill_switch_active = True
@@ -1003,53 +1088,23 @@ def run_autopilot_cycle(
     # Use real Alpaca Paper/Live equity & open positions when connected, else Local SQLite Paper
     scan_equity = snap.total_equity
     scan_positions = snap.positions
-    scan_daily_pnl = snap.daily_pnl_pct
-    pending_buy_syms: set[str] = set()
-    pending_sell_syms: set[str] = set()
-    alpaca_open_orders_ok = True
-    if c.account_mode.upper() == "LIVE" or c.use_alpaca_paper:
-        try:
-            a_info = get_alpaca_account_info(c.account_mode.upper())
-            if float(a_info["equity"]) > 0:
-                scan_equity = float(a_info["equity"])
-                scan_daily_pnl = float(a_info["day_pnl_pct"])
-                scan_positions = {
-                    str(p["symbol"]).upper(): {
-                        "shares": float(p.get("qty") or 0.0),
-                        "avg_cost": float(p.get("avg_entry_price") or 0.0),
-                        "live_price": float(p.get("current_price") or 0.0),
-                        "market_value": float(p.get("market_value") or 0.0),
-                    }
-                    for p in a_info.get("positions", [])
-                }
-        except Exception as exc:
-            inc = tracker.capture(
-                "alpaca_sync",
-                exc,
-                severity="WARNING",
-                context={"stage": "account_info", "account_mode": c.account_mode},
-                send_discord=c.send_discord_alerts,
-                alert_fn=send_alert_message,
-            )
-            st_db.log_event("ERROR", f"Alpaca account sync error (#INC-{inc.id}): {exc}", severity="WARNING")
-        try:
-            open_orders = get_alpaca_open_orders(c.account_mode.upper())
-            pending_buy_syms, pending_sell_syms = extract_pending_order_symbols(open_orders)
-        except Exception as exc:
-            # Fail closed on auto-execution if we cannot verify pending broker orders
-            alpaca_open_orders_ok = False
-            res.execution_errors += 1
-            inc = tracker.capture(
-                "alpaca_sync",
-                exc,
-                severity="ERROR",
-                context={"stage": "open_orders", "account_mode": c.account_mode},
-                send_discord=False,
-            )
-            err_msg = f"Could not read Alpaca open orders (#INC-{inc.id}: {exc}); skipping auto-execution this cycle to prevent duplicate orders."
-            res.actions_taken.append(err_msg)
-            res.error_details.append(f"[#INC-{inc.id}] {inc.title}: {exc}")
-            st_db.log_event("ERROR", err_msg, severity="WARNING")
+    scan_daily_pnl = active_daily_pnl_pct
+    scan_live_prices: dict[str, float] = dict(price_cache)
+    if use_alpaca and alp_info is not None and float(alp_info.get("equity") or 0.0) > 0:
+        scan_equity = float(alp_info["equity"])
+        scan_daily_pnl = float(alp_info.get("day_pnl_pct") or 0.0)
+        scan_positions = {}
+        for p in alp_info.get("positions", []):
+            sym_p = str(p["symbol"]).upper()
+            cur_p = float(p.get("current_price") or 0.0)
+            scan_positions[sym_p] = {
+                "shares": float(p.get("qty") or 0.0),
+                "avg_cost": float(p.get("avg_entry_price") or 0.0),
+                "live_price": cur_p,
+                "market_value": float(p.get("market_value") or 0.0),
+            }
+            if cur_p > 0:
+                scan_live_prices[sym_p] = cur_p
 
     eff_max_pos = max(4.0, round(c.max_position_pct * combined_mult, 1))
     eff_target_vol = max(5.0, round(c.target_annual_vol_pct * combined_mult, 1))
@@ -1061,17 +1116,29 @@ def run_autopilot_cycle(
         max_drawdown_pct=c.max_drawdown_limit_pct,
     )
     universe = list(dict.fromkeys((c.universe or []) + list(scan_positions.keys())))
-    suggestions, _errs = generate_trade_suggestions(
+    suggestions, data_errs = generate_trade_suggestions(
         tickers=universe,
         forecaster=forecaster,
         portfolio_equity=scan_equity,
         current_positions=scan_positions,
         current_daily_pnl_pct=scan_daily_pnl,
-        current_drawdown_pct=snap.drawdown_pct,
+        current_drawdown_pct=active_drawdown_pct,
         horizon_days=c.horizon_days,
         guardrails=guardrails,
         check_earnings=True,
+        live_prices=scan_live_prices or None,
     )
+    for d_err in data_errs:
+        sym_err = d_err.split(":", 1)[0].strip().upper() if ":" in d_err else ""
+        tracker.capture(
+            "signal_data",
+            d_err,
+            ticker=sym_err,
+            severity="WARNING",
+            context={"stage": "generate_trade_suggestions"},
+            send_discord=False,
+        )
+        st_db.log_event("DATA_WARNING", f"Signal scan data warning: {d_err}", severity="WARNING")
 
     actionable = [s for s in suggestions if s.action in ("BUY", "ADD", "TRIM", "SELL") and abs(s.suggested_dollars) >= 25.0]
     for sig in actionable:
@@ -1132,6 +1199,23 @@ def run_autopilot_cycle(
             min_rebal_dollars = max(250.0, scan_equity * 0.015)
             if sig.action in ("ADD", "TRIM") and trade_dollars < min_rebal_dollars:
                 continue
+            # Anti-whipsaw cooldown: don't flip a freshly traded ticker within min_hold_hours
+            # unless it's a sharp collapse (Downtrend or score < 35).
+            if c.min_hold_hours > 0:
+                last_ts = st_db.get_last_trade_timestamp(sym_u, c.account_mode.upper())
+                if last_ts is not None:
+                    hrs_since = (datetime.now(timezone.utc) - last_ts).total_seconds() / 3600.0
+                    is_emergency_exit = (
+                        sig.action == "SELL"
+                        and (sig.trend == "Downtrend" or sig.confluence_score < 35.0)
+                    )
+                    if hrs_since < c.min_hold_hours and not is_emergency_exit:
+                        st_db.log_event(
+                            "COOLDOWN_SKIP",
+                            f"Skipped {sig.action} {sym_u}: last traded {hrs_since:.1f}h ago (< {c.min_hold_hours:.0f}h anti-whipsaw cooldown).",
+                            severity="INFO",
+                        )
+                        continue
             total_friction = c.fee_bps + c.slippage_bps
             try:
                 if c.use_alpaca_paper:
@@ -1165,14 +1249,16 @@ def run_autopilot_cycle(
                     st_db.record_broker_execution("DEMO", sig.ticker, side_word, trade_dollars, "local_sqlite")
                 if side_word == "BUY":
                     try:
+                        led_lo10 = sig.raw_lo10_price if sig.raw_lo10_price > 0 else sig.stop_loss_price
+                        led_hi90 = sig.raw_hi90_price if sig.raw_hi90_price > 0 else sig.take_profit_price
                         led.log_prediction(
                             ticker=sig.ticker,
                             origin_date=datetime.now(timezone.utc).strftime("%Y-%m-%d"),
                             horizon_days=c.horizon_days,
                             spot_price=sig.current_price,
                             pred_mid=sig.current_price * (1.0 + sig.projected_move_pct / 100.0),
-                            pred_lo10=sig.stop_loss_price,
-                            pred_hi90=sig.take_profit_price,
+                            pred_lo10=led_lo10,
+                            pred_hi90=led_hi90,
                             source="autopilot_full_auto",
                         )
                     except Exception:

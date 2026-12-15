@@ -453,7 +453,7 @@ def _render_derivatives_paper_book(
         ]
         st.dataframe(
             df[show_cols],
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             column_config={
                 "id": st.column_config.NumberColumn("ID", format="%d"),
@@ -472,7 +472,7 @@ def _render_derivatives_paper_book(
             realized_in = c3.number_input("Realized P&L ($)", value=0.0, step=10.0, key=f"exit_pnl_{asset_type}")
             c4.write("")
             c4.write("")
-            if c4.button("Mark Position Closed", key=f"close_btn_{asset_type}", use_container_width=True):
+            if c4.button("Mark Position Closed", key=f"close_btn_{asset_type}", width="stretch"):
                 journal.close_position(close_id, exit_spot, realized_in)
                 st.success(f"Closed position #{close_id} with P&L ${realized_in:+,.2f}.")
                 st.rerun()
@@ -573,7 +573,7 @@ def _render_stocks_planner(
     if st.button(
         f"Generate 3 Stock/ETF Plans for ${amount:,.0f} on GPU",
         type="primary",
-        use_container_width=True,
+        width="stretch",
         key="pl_generate_btn",
         help="Fetches live Yahoo Finance prices, runs TimesFM 2.5 on your RTX 5080 across all candidate assets, and simulates 1,500 correlated paths for each of the 3 plans.",
     ):
@@ -655,7 +655,7 @@ def _render_stocks_planner(
             "Every plan is auto-saved to disk so refreshing your browser never loses your results. The highlighted card best matches your stated risk appetite & goal.",
         )
     with hdr_r:
-        if st.button("Clear Saved Plans", key="pl_clear_stocks", use_container_width=True):
+        if st.button("Clear Saved Plans", key="pl_clear_stocks", width="stretch"):
             for k in ("pl_plans", "pl_last_inputs", "pl_updated_at"):
                 st.session_state.pop(k, None)
             delete_persisted_keys(["pl_plans", "pl_last_inputs", "pl_updated_at"])
@@ -699,7 +699,7 @@ def _render_stocks_planner(
         "Visual Comparison: All 3 Plans Side-by-Side",
         "Left: projected median dollar paths over your timeline. Right: ending dollar value with 10th-to-90th percentile downside/upside bars.",
     )
-    st.plotly_chart(compare_scenarios_chart([p.scenario for p in plans]), use_container_width=True)
+    st.plotly_chart(compare_scenarios_chart([p.scenario for p in plans]), width="stretch")
 
     st.divider()
     section_title_fn(
@@ -722,7 +722,7 @@ def _render_stocks_planner(
     if a1.button(
         f"Adopt in Paper Portfolio (${last_inputs.amount:,.0f})",
         type="primary",
-        use_container_width=True,
+        width="stretch",
         key="pl_adopt_stock",
         help="Resets your built-in SQLite Local Paper Portfolio to this exact dollar amount and automatically executes all holdings with TimesFM stop-losses & targets.",
     ):
@@ -756,7 +756,7 @@ def _render_stocks_planner(
 
     if a2.button(
         "Send All 3 to Scenario Studio",
-        use_container_width=True,
+        width="stretch",
         key="pl_send_sc",
         help="Saves all 3 generated plans into Scenario Studio so you can apply custom crash or bull stress tests to them.",
     ):
@@ -771,7 +771,7 @@ def _render_stocks_planner(
     )
     if a3.button(
         f"✓ Logged to Ledger ({len(chosen.holdings)})" if stock_logged else "Log Plan to Prediction Ledger",
-        use_container_width=True,
+        width="stretch",
         disabled=stock_logged,
         key=f"pl_log_ledger_{chosen.plan_id}",
         help=(
@@ -802,7 +802,7 @@ def _render_stocks_planner(
 
     if a4.button(
         "Post Plan to Discord",
-        use_container_width=True,
+        width="stretch",
         key="pl_post_discord",
         help="Posts this exact recommended plan (dollar allocations, shares, stop-losses, and clickable links) to your saved Discord Webhook.",
     ):
@@ -853,7 +853,7 @@ def _render_stocks_planner(
             "Upside Target ($)": st.column_config.NumberColumn("Upside Target ($)", format="$%.2f", help="TimesFM 90% upside target level over your chosen horizon."),
         }
     )
-    st.dataframe(h_df, use_container_width=True, hide_index=True, column_config=h_cfg)
+    st.dataframe(h_df, width="stretch", hide_index=True, column_config=h_cfg)
 
     c_left, c_right = st.columns([1.45, 1.0])
     with c_left:
@@ -861,7 +861,7 @@ def _render_stocks_planner(
             f"{chosen.title} — Probabilistic Dollar Cone",
             "Green line = median path; blue inner band = 50% of outcomes; outer band = 80% of outcomes; gray dashed line = total dollars contributed.",
         )
-        st.plotly_chart(scenario_fan_chart(chosen.scenario), use_container_width=True)
+        st.plotly_chart(scenario_fan_chart(chosen.scenario), width="stretch")
     with c_right:
         section_title_fn(
             "Historical Stress Replay (Real Past Markets)",
@@ -870,7 +870,7 @@ def _render_stocks_planner(
         if not chosen.crisis_replay.empty:
             st.dataframe(
                 chosen.crisis_replay,
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
                 column_config=column_help_fn(list(chosen.crisis_replay.columns)),
             )
@@ -958,7 +958,7 @@ def _render_options_planner(
     if st.button(
         f"Generate 3 Defined-Risk Options Plans for ${budget:,.0f} on GPU",
         type="primary",
-        use_container_width=True,
+        width="stretch",
         key="opt_pl_gen_btn",
         help="Runs batched TimesFM 2.5 GPU forecasts + fetches live Yahoo Finance options chains to select exact affordable strikes and spread widths.",
     ):
@@ -1038,7 +1038,7 @@ def _render_options_planner(
             "Auto-saved to disk so refreshing your browser never loses these plans. Every trade uses real strikes from Yahoo Finance chains and strict defined risk (zero naked shorts).",
         )
     with oh_r:
-        if st.button("Clear Saved Plans", key="opt_pl_clear", use_container_width=True):
+        if st.button("Clear Saved Plans", key="opt_pl_clear", width="stretch"):
             for k in ("opt_pl_plans", "opt_pl_last_inputs", "opt_pl_updated_at"):
                 st.session_state.pop(k, None)
             delete_persisted_keys(["opt_pl_plans", "opt_pl_last_inputs", "opt_pl_updated_at"])
@@ -1079,7 +1079,7 @@ def _render_options_planner(
         "Visual Comparison: Risk, Reward & Cash Cushion Across All 3 Options Plans",
         "Green = Max Profit, Red = Defined Max Loss, Blue = Capital/Collateral Required, Gray = Untouched Cash Reserve.",
     )
-    st.plotly_chart(_options_compare_chart(opt_plans), use_container_width=True)
+    st.plotly_chart(_options_compare_chart(opt_plans), width="stretch")
 
     st.divider()
     section_title_fn(
@@ -1104,7 +1104,7 @@ def _render_options_planner(
     if b1.button(
         f"✓ Adopted in Options Paper Book" if opt_adopted else f"Adopt in Options Paper Book (${chosen.capital_deployed:,.0f})",
         type="secondary" if opt_adopted else "primary",
-        use_container_width=True,
+        width="stretch",
         disabled=opt_adopted,
         key=f"opt_pl_adopt_{chosen.plan_id}",
         help=(
@@ -1136,7 +1136,7 @@ def _render_options_planner(
 
     if b2.button(
         f"✓ Logged to Prediction Ledger ({len(chosen.trades)})" if opt_logged else "Log Underlyings to Prediction Ledger",
-        use_container_width=True,
+        width="stretch",
         disabled=opt_logged,
         key=f"opt_pl_ledger_{chosen.plan_id}",
         help=(
@@ -1162,7 +1162,7 @@ def _render_options_planner(
 
     if b3.button(
         "Post Options Plan to Discord",
-        use_container_width=True,
+        width="stretch",
         key="opt_pl_discord",
         help="Sends the exact strikes, expiration, max profit/loss, and OptionsANIMAL exit rules to your Discord webhook.",
     ):
@@ -1217,13 +1217,13 @@ def _render_options_planner(
             "ATM IV (%)": st.column_config.NumberColumn("ATM IV (%)", format="%.1f%%", help="Annualized at-the-money implied volatility."),
         }
     )
-    st.dataframe(o_df, use_container_width=True, hide_index=True, column_config=o_cfg)
+    st.dataframe(o_df, width="stretch", hide_index=True, column_config=o_cfg)
 
     section_title_fn(
         f"{chosen.title} — Expiration P&L Payoff Profile",
         "Shows exact profit or loss in USD at expiration across underlying percentage moves from -28% to +28%.",
     )
-    st.plotly_chart(_option_trade_payoff_chart(chosen), use_container_width=True)
+    st.plotly_chart(_option_trade_payoff_chart(chosen), width="stretch")
     _render_derivatives_paper_book("Options", section_title_fn)
 
 
@@ -1299,7 +1299,7 @@ def _render_futures_planner(
     if st.button(
         f"Generate 3 Margin-Safe Futures Plans for ${budget:,.0f} on GPU",
         type="primary",
-        use_container_width=True,
+        width="stretch",
         key="fut_pl_gen_btn",
         help="Runs batched TimesFM 2.5 GPU forecasts across global futures and computes exact Micro/Mini contracts, overnight margin buffers, and bracket stop/target levels.",
     ):
@@ -1383,7 +1383,7 @@ def _render_futures_planner(
             "Auto-saved to disk so refreshing your browser never loses these plans. Every plan calculates real notional exposure, effective leverage, overnight initial margin, and bracket stops.",
         )
     with fh_r:
-        if st.button("Clear Saved Plans", key="fut_pl_clear", use_container_width=True):
+        if st.button("Clear Saved Plans", key="fut_pl_clear", width="stretch"):
             for k in ("fut_pl_plans", "fut_pl_last_inputs", "fut_pl_updated_at"):
                 st.session_state.pop(k, None)
             delete_persisted_keys(["fut_pl_plans", "fut_pl_last_inputs", "fut_pl_updated_at"])
@@ -1423,7 +1423,7 @@ def _render_futures_planner(
         "Visual Comparison: Stop Risk, Target Gain & Margin Cushion",
         "Green = Target Gain, Red = Dollar Risk to Stop-Loss, Amber = Margin/Capital Used, Blue = Free Cash Buffer.",
     )
-    st.plotly_chart(_futures_compare_chart(fut_plans), use_container_width=True)
+    st.plotly_chart(_futures_compare_chart(fut_plans), width="stretch")
 
     st.divider()
     section_title_fn(
@@ -1451,7 +1451,7 @@ def _render_futures_planner(
     if b1.button(
         "✓ Adopted in Futures Paper Book" if fut_adopted else f"Adopt in Futures Paper Book (${chosen.total_margin_used:,.0f})",
         type="secondary" if fut_adopted else "primary",
-        use_container_width=True,
+        width="stretch",
         disabled=fut_adopted,
         key=f"fut_pl_adopt_{chosen.plan_id}",
         help=(
@@ -1483,7 +1483,7 @@ def _render_futures_planner(
 
     if b2.button(
         f"✓ Logged to Prediction Ledger ({len(chosen.positions)})" if fut_logged else "Log Futures to Prediction Ledger",
-        use_container_width=True,
+        width="stretch",
         disabled=fut_logged,
         key=f"fut_pl_ledger_{chosen.plan_id}",
         help=(
@@ -1510,7 +1510,7 @@ def _render_futures_planner(
 
     if b3.button(
         "Post Futures Plan to Discord",
-        use_container_width=True,
+        width="stretch",
         key="fut_pl_discord",
         help="Posts the exact contracts, margin cushion, stops, and targets to your saved Discord webhook.",
     ):
@@ -1568,7 +1568,7 @@ def _render_futures_planner(
             "Prob. Profit (%)": st.column_config.NumberColumn("Prob. Profit (%)", format="%.1f%%"),
         }
     )
-    st.dataframe(f_df, use_container_width=True, hide_index=True, column_config=f_cfg)
+    st.dataframe(f_df, width="stretch", hide_index=True, column_config=f_cfg)
     _render_derivatives_paper_book("Futures", section_title_fn)
 
 

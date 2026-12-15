@@ -496,7 +496,7 @@ def render_options_tab(
     for note in guardrail_notes:
         st.markdown(f"- {note}")
 
-    st.plotly_chart(_payoff_chart(payoff, tfm_mid, tfm_lo10, tfm_hi90, ticker, exp_choice), use_container_width=True)
+    st.plotly_chart(_payoff_chart(payoff, tfm_mid, tfm_lo10, tfm_hi90, ticker, exp_choice), width="stretch")
 
     # --- IV Smile & Live Chain Explorer ---
     st.divider()
@@ -504,7 +504,7 @@ def render_options_tab(
         "Implied Volatility Skew & Live Calls / Puts Chain",
         "Shows live bid/ask prices, trading volume, open interest, and implied volatility across strikes near the current stock price.",
     )
-    st.plotly_chart(_iv_smile_chart(snap.calls, snap.puts, snap.spot_price, ticker, exp_choice), use_container_width=True)
+    st.plotly_chart(_iv_smile_chart(snap.calls, snap.puts, snap.spot_price, ticker, exp_choice), width="stretch")
 
     chain_cols = ["strike", "lastPrice", "bid", "ask", "mid", "volume", "openInterest", "iv_pct", "inTheMoney"]
     opt_col_cfg = {
@@ -525,12 +525,12 @@ def render_options_tab(
         st.markdown("**Live Calls (Near Spot ±10%)**")
         c_view = snap.calls[(snap.calls["strike"] >= lo_b) & (snap.calls["strike"] <= hi_b)].copy()
         c_view["iv_pct"] = c_view["impliedVolatility"].fillna(0.0) * 100.0
-        st.dataframe(c_view[chain_cols], use_container_width=True, hide_index=True, column_config=opt_col_cfg)
+        st.dataframe(c_view[chain_cols], width="stretch", hide_index=True, column_config=opt_col_cfg)
     with c_right:
         st.markdown("**Live Puts (Near Spot ±10%)**")
         p_view = snap.puts[(snap.puts["strike"] >= lo_b) & (snap.puts["strike"] <= hi_b)].copy()
         p_view["iv_pct"] = p_view["impliedVolatility"].fillna(0.0) * 100.0
-        st.dataframe(p_view[chain_cols], use_container_width=True, hide_index=True, column_config=opt_col_cfg)
+        st.dataframe(p_view[chain_cols], width="stretch", hide_index=True, column_config=opt_col_cfg)
 
 
 def render_futures_tab(
@@ -582,7 +582,7 @@ def render_futures_tab(
         with t1:
             st.caption(f"Fetched: **{now_utc}** · Horizon: **{preset['short_label']}** · Auto-refresh: **{refresh_opt}**")
         with t2:
-            if st.button("Refresh Futures", use_container_width=True, key="fut_refresh_btn", help="Pull latest 24/5 futures quotes from Yahoo Finance."):
+            if st.button("Refresh Futures", width="stretch", key="fut_refresh_btn", help="Pull latest 24/5 futures quotes from Yahoo Finance."):
                 st.rerun(scope="fragment")
 
         if not sel_futs:
@@ -620,7 +620,7 @@ def render_futures_tab(
             "Global Futures Risk vs. Projected Return Map",
             "Left = calmer contracts (e.g., Treasuries); Right = high-swing contracts (e.g., Natural Gas, Bitcoin, Silver). Up = stronger TimesFM projection.",
         )
-        st.plotly_chart(risk_reward_scatter_chart(fut_df, str(preset["short_label"])), use_container_width=True)
+        st.plotly_chart(risk_reward_scatter_chart(fut_df, str(preset["short_label"])), width="stretch")
 
         section_title_fn(
             "Live Futures Comparison Table (Including Dollar Contract Notional & Daily Swing)",
@@ -642,7 +642,7 @@ def render_futures_tab(
         )
         st.dataframe(
             fut_df[show_cols].sort_values("Projected Move (%)", ascending=False),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             column_config=f_cfg,
         )
@@ -721,7 +721,7 @@ def render_futures_tab(
                 history_bars=int(preset["history_bars"]),
                 show_trend_lines=True,
             ),
-            use_container_width=True,
+            width="stretch",
         )
 
         if errs:

@@ -106,7 +106,7 @@ def render_trade_desk_tab(
         st.write("")
         if st.button(
             "Reset Local Paper Account",
-            use_container_width=True,
+            width="stretch",
             help="Clears all simulated local positions & orders and resets your paper cash to the selected starting amount.",
         ):
             LocalPaperBroker().reset_portfolio(float(reset_amt))
@@ -212,13 +212,13 @@ def render_trade_desk_tab(
                 "Target ($)": st.column_config.Column("Target ($)", help="Upside target price anchored to TimesFM's 90th-percentile band."),
             }
         )
-        st.dataframe(pos_df, use_container_width=True, hide_index=True, column_config=pos_col_cfg)
+        st.dataframe(pos_df, width="stretch", hide_index=True, column_config=pos_col_cfg)
 
         if not use_alpaca:
             act_c1, act_c2 = st.columns([1.4, 2.6])
             if act_c1.button(
                 "Check Stop-Loss / Target Exits Now",
-                use_container_width=True,
+                width="stretch",
                 help="Checks live prices against all open stop-loss and take-profit levels and automatically closes any triggered position.",
             ):
                 live_p = {sym: p["live_price"] for sym, p in snap.positions.items()}
@@ -231,7 +231,7 @@ def render_trade_desk_tab(
             with act_c2:
                 close_cols = st.columns(min(len(snap.positions), 4))
                 for idx, sym in enumerate(list(snap.positions.keys())[:4]):
-                    if close_cols[idx].button(f"Close {sym}", key=f"close_{sym}", use_container_width=True, help=f"Sell 100% of your paper position in {sym} at live market price."):
+                    if close_cols[idx].button(f"Close {sym}", key=f"close_{sym}", width="stretch", help=f"Sell 100% of your paper position in {sym} at live market price."):
                         p = snap.positions[sym]
                         local_broker.execute_order(
                             sym,
@@ -331,7 +331,7 @@ def render_trade_desk_tab(
     gen_clicked = gen_col.button(
         "Generate Live Trade Suggestions on GPU",
         type="primary",
-        use_container_width=True,
+        width="stretch",
         help="Runs TimesFM 2.5 on your GPU across your candidate universe and produces risk-checked BUY/ADD/TRIM/SELL/HOLD tickets.",
     )
 
@@ -362,7 +362,7 @@ def render_trade_desk_tab(
     if approve_all_col.button(
         f"Approve & Execute All Passing ({len(actionable)})",
         disabled=len(actionable) == 0,
-        use_container_width=True,
+        width="stretch",
         help="Executes every passing BUY, ADD, TRIM, and SELL ticket below (sells run first to free cash) in your selected Paper Account.",
     ):
         executed_count = 0
@@ -397,7 +397,7 @@ def render_trade_desk_tab(
     if alert_col.button(
         "Post to Discord Now",
         disabled=len(suggestions) == 0,
-        use_container_width=True,
+        width="stretch",
         help="Posts a rich color-coded Discord embed with all actionable recommendations, stop-losses, targets, and clickable Yahoo/Google/TradingView links to your saved Discord Webhook.",
     ):
         msg = format_suggestions_message(suggestions, snap.total_equity, snap.drawdown_pct, mode_label=snap.broker_name)
@@ -478,7 +478,7 @@ def render_trade_desk_tab(
                     key=f"approve_{s.ticker}_{s.action}",
                     disabled=not s.can_execute,
                     type="primary" if s.action in ("BUY", "SELL") else "secondary",
-                    use_container_width=True,
+                    width="stretch",
                     help=f"Submit this paper {s.action} order (${abs(s.suggested_dollars):,.0f} of {s.ticker}) to {snap.broker_name}.",
                 ):
                     side = "BUY" if s.action in ("BUY", "ADD") else "SELL"
@@ -541,7 +541,7 @@ def render_trade_desk_tab(
                     "Guardrail": st.column_config.Column("Guardrail", help="Whether the trade passes all hard risk limits or was capped/blocked."),
                 }
             )
-            st.dataframe(full_tbl, use_container_width=True, hide_index=True, column_config=t_cfg)
+            st.dataframe(full_tbl, width="stretch", hide_index=True, column_config=t_cfg)
 
     # --- 5. Equity History & Audit Log ---
     if not use_alpaca:
@@ -555,7 +555,7 @@ def render_trade_desk_tab(
                 "Paper Equity Curve",
                 "Tracks your simulated account value over time as paper orders execute and market prices move.",
             )
-            st.plotly_chart(_paper_equity_chart(eq_hist), use_container_width=True)
+            st.plotly_chart(_paper_equity_chart(eq_hist), width="stretch")
         with h_right:
             section_title_fn(
                 "Order Audit Log",
@@ -564,7 +564,7 @@ def render_trade_desk_tab(
             if orders_df.empty:
                 st.info("No paper trades executed yet. Click **Generate Live Trade Suggestions on GPU** above and approve a ticket to record your first paper fill.")
             else:
-                st.dataframe(orders_df, use_container_width=True, hide_index=True)
+                st.dataframe(orders_df, width="stretch", hide_index=True)
                 st.download_button(
                     "Export Order Audit Log (CSV)",
                     data=orders_df.to_csv(index=False).encode("utf-8"),
@@ -595,7 +595,7 @@ def render_trade_desk_tab(
         with d2:
             st.write("")
             st.write("")
-            if st.button("Save Webhook", use_container_width=True, help="Saves your Discord Webhook URL locally inside data/alert_settings.json so both the UI and scheduler can use it."):
+            if st.button("Save Webhook", width="stretch", help="Saves your Discord Webhook URL locally inside data/alert_settings.json so both the UI and scheduler can use it."):
                 save_alert_settings(
                     discord_webhook_url=hook_in,
                     telegram_bot_token=saved_alerts["telegram_bot_token"],
@@ -605,7 +605,7 @@ def render_trade_desk_tab(
         with d3:
             st.write("")
             st.write("")
-            if st.button("Save & Test Ping", type="primary", use_container_width=True, help="Saves your webhook URL and sends an instant test embed to your Discord channel."):
+            if st.button("Save & Test Ping", type="primary", width="stretch", help="Saves your webhook URL and sends an instant test embed to your Discord channel."):
                 save_alert_settings(
                     discord_webhook_url=hook_in,
                     telegram_bot_token=saved_alerts["telegram_bot_token"],
