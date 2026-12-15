@@ -28,7 +28,10 @@ from src.trading.autopilot_engine import (
 )
 from src.trading.autopilot_state import AutopilotStore, load_autopilot_config
 from src.trading.incident_tracker import IncidentTracker
-from src.trading.parallel_challenges import dispatch_all_parallel_challenges_to_discord
+from src.trading.parallel_challenges import (
+    dispatch_all_parallel_challenges_to_discord,
+    rebalance_adaptive_challenges_if_due,
+)
 
 NY_TZ = ZoneInfo("America/New_York")
 
@@ -145,6 +148,22 @@ def main() -> None:
 
             # 3. Core Autopilot Monitoring, Shield & Signal Cycle
             res = run_autopilot_cycle(forecaster=forecaster, cfg=cfg, store=store)
+            # 3b. Isolated Adaptive Bull/Bear Challenge (#5) rebalance check (strictly separate from Autopilot/Alpaca)
+            if res.market_open:
+                try:
+                    adapt_notes = rebalance_adaptive_challenges_if_due(forecaster=forecaster)
+                    for an in adapt_notes:
+                        store.log_event("ADAPTIVE_CHALLENGE", an, severity="INFO")
+                        print(f"[autopilot-daemon] {an}", flush=True)
+                except Exception as a_exc:
+                    inc = tracker.capture(
+                        "adaptive_challenge",
+                        a_exc,
+                        severity="WARNING",
+                        include_traceback=True,
+                        send_discord=False,
+                    )
+                    store.log_event("ERROR", f"Adaptive challenge rebalance error (#INC-{inc.id}): {a_exc}", severity="WARNING")
             print(
                 f"[autopilot-daemon] {res.timestamp} | mode={res.mode} | market={'OPEN' if res.market_open else 'CLOSED'} | "
                 f"shield={res.combined_risk_multiplier:.2f}x | "

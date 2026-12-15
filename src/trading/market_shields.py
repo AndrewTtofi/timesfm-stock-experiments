@@ -97,6 +97,91 @@ class NewsShieldReport:
 
 
 @dataclass
+class MarketRegimeProfile:
+    regime: str  # "BULL_OFFENSE" | "NORMAL_BALANCED" | "BEAR_DEFENSE"
+    max_invested_pct: float
+    max_position_pct: float
+    target_annual_vol_pct: float
+    allow_defensive_bonds: bool
+    summary: str
+
+
+DEFENSIVE_BOND_TICKERS: frozenset[str] = frozenset({"TLT", "IEF", "SHY", "SGOV", "BIL", "BND", "USFR", "TFLO"})
+
+
+def classify_market_regime(
+    spy_price: float,
+    spy_ma50: float,
+    spy_ma200: float,
+    spy_ann_vol_20d_pct: float,
+    vix_level: float | None = None,
+) -> MarketRegimeProfile:
+    """Strictly causal market regime classifier for Regime-Adaptive Bull Offense / Bear Defense.
+
+    - BULL_OFFENSE: SPY in confirmed uptrend (price > 50d > 200d) & calm volatility (<20% vol / VIX < 19)
+      -> deploy 95% capital into top relative-strength leaders, avoid diluting into slow bonds.
+    - BEAR_DEFENSE: SPY below 200d MA or volatility storm (>=26% vol / VIX >= 25)
+      -> cut exposure to <=45% (55%+ safe cash) and rotate into defensive havens (GLD/TLT/SGOV).
+    - NORMAL_BALANCED: transitional / choppy uptrend -> balanced 85% max invested with standard vol targeting.
+    """
+    vol_calm = spy_ann_vol_20d_pct < 20.0 and (vix_level is None or vix_level < 19.0)
+    vol_storm = spy_ann_vol_20d_pct >= 26.0 or (vix_level is not None and vix_level >= 25.0)
+
+    if spy_price > spy_ma50 and spy_ma50 > spy_ma200 and vol_calm:
+        return MarketRegimeProfile(
+            regime="BULL_OFFENSE",
+            max_invested_pct=95.0,
+            max_position_pct=35.0,
+            target_annual_vol_pct=24.0,
+            allow_defensive_bonds=False,
+            summary="Confirmed Bull Market (SPY > 50d > 200d, calm vol) — Bull Offense active (95% invested in leaders).",
+        )
+    if spy_price <= spy_ma200 or vol_storm:
+        return MarketRegimeProfile(
+            regime="BEAR_DEFENSE",
+            max_invested_pct=45.0,
+            max_position_pct=20.0,
+            target_annual_vol_pct=10.0,
+            allow_defensive_bonds=True,
+            summary="Bear / Storm Regime (SPY <= 200d or high vol) — Bear Defense active (55%+ cash & safe havens).",
+        )
+    return MarketRegimeProfile(
+        regime="NORMAL_BALANCED",
+        max_invested_pct=85.0,
+        max_position_pct=25.0,
+        target_annual_vol_pct=16.0,
+        allow_defensive_bonds=True,
+        summary="Normal / Choppy Market — Balanced 85% exposure with volatility sizing.",
+    )
+
+
+def evaluate_live_market_regime(vix_level: float | None = None) -> MarketRegimeProfile:
+    """Fetch live SPY daily history to classify current market regime for Regime-Adaptive Autopilot."""
+    try:
+        df = fetch_live_ohlcv("SPY", interval="1d", period="2y", auto_adjust=True)
+        close = df["close"].astype(float)
+        if len(close) >= 200:
+            spy_p = float(close.iloc[-1])
+            ma50 = float(close.tail(50).mean())
+            ma200 = float(close.tail(200).mean())
+            lr = (close / close.shift(1)).dropna()
+            import numpy as np
+
+            vol20 = float(np.log(lr.tail(20)).std() * np.sqrt(252.0) * 100.0)
+            return classify_market_regime(spy_p, ma50, ma200, vol20, vix_level=vix_level)
+    except Exception:
+        pass
+    return MarketRegimeProfile(
+        regime="NORMAL_BALANCED",
+        max_invested_pct=85.0,
+        max_position_pct=25.0,
+        target_annual_vol_pct=16.0,
+        allow_defensive_bonds=True,
+        summary="Live SPY regime history unavailable — defaulting to Balanced 85% exposure.",
+    )
+
+
+@dataclass
 class DriftGuardReport:
     status: str  # "WARMING_UP" | "HEALTHY" | "DRIFT_WARNING"
     graded_count: int

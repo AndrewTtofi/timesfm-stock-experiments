@@ -29,7 +29,15 @@ from src.trading.derivatives_planner import (
     generate_three_options_plans,
 )
 from src.trading.live_tracker import mark_derivatives_position_live
+from src.trading.market_shields import (
+    DEFENSIVE_BOND_TICKERS,
+    MarketRegimeProfile,
+    evaluate_live_market_regime,
+    evaluate_vix_regime,
+)
 from src.trading.planner import PlannerInputs, generate_three_recommended_plans
+
+ADAPTIVE_CHALLENGE_UNIVERSE: tuple[str, ...] = ("SPY", "QQQ", "AAPL", "MSFT", "NVDA", "SMH", "GLD", "TLT", "SGOV")
 
 DEFAULT_PARALLEL_DB = Path("data/parallel_challenges.db")
 
@@ -107,6 +115,16 @@ class ParallelChallengeStore:
                     snap_date TEXT NOT NULL,
                     value REAL NOT NULL,
                     PRIMARY KEY (challenge_id, snap_date)
+                );
+                CREATE TABLE IF NOT EXISTS challenge_rebalance_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    challenge_id INTEGER NOT NULL,
+                    rebalanced_at TEXT NOT NULL,
+                    rebal_date TEXT NOT NULL,
+                    regime TEXT NOT NULL,
+                    equity_before REAL NOT NULL,
+                    turnover_pct REAL NOT NULL,
+                    note TEXT NOT NULL DEFAULT ''
                 );
                 """
             )
@@ -217,6 +235,48 @@ class ParallelChallengeStore:
     def delete_challenge(self, challenge_id: int) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM challenges WHERE id = ?", (int(challenge_id),))
+
+    def update_basket_holdings(self, challenge_id: int, holdings: list[dict[str, Any]], cash_reserve: float) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE challenges SET holdings_json = ?, cash_reserve = ? WHERE id = ?",
+                (json.dumps(holdings, default=str), round(float(cash_reserve), 2), int(challenge_id)),
+            )
+
+    def get_last_rebalance(self, challenge_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM challenge_rebalance_log WHERE challenge_id = ? ORDER BY id DESC LIMIT 1",
+                (int(challenge_id),),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def record_rebalance(
+        self,
+        challenge_id: int,
+        regime: str,
+        equity_before: float,
+        turnover_pct: float,
+        note: str = "",
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO challenge_rebalance_log (
+                    challenge_id, rebalanced_at, rebal_date, regime, equity_before, turnover_pct, note
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(challenge_id),
+                    now.strftime("%Y-%m-%d %H:%M UTC"),
+                    now.strftime("%Y-%m-%d"),
+                    regime,
+                    round(float(equity_before), 2),
+                    round(float(turnover_pct), 2),
+                    note,
+                ),
+            )
 
 
 def evaluate_all_challenges(
@@ -614,6 +674,278 @@ def launch_full_parallel_suite(
         created_ids.append(cid)
 
     return created_ids
+
+
+def compute_adaptive_bull_bear_allocation(
+    forecaster: TimesFM2p5Forecaster,
+    total_capital: float,
+    tickers: list[str] | tuple[str, ...] = ADAPTIVE_CHALLENGE_UNIVERSE,
+    horizon_days: int = 20,
+) -> tuple[MarketRegimeProfile, list[dict[str, Any]], float, list[dict[str, Any]]]:
+    """Compute strictly isolated Regime-Adaptive Bull Offense / Bear Defense basket weights.
+
+    Returns ``(regime_profile, holdings_list, cash_reserve, ledger_entries)``.
+    Does NOT read or modify Autopilot config, Alpaca, or Challenges #1–#4.
+    """
+    import numpy as np
+
+    from app.analytics import analyze_asset_behavior, asset_name, compute_implied_price_cone
+    from src.backtest.portfolio_backtest import _cap_and_normalize_weights
+    from src.data.loader import fetch_live_ohlcv
+
+    vix = evaluate_vix_regime()
+    reg = evaluate_live_market_regime(vix_level=vix.vix_level)
+    unique = list(dict.fromkeys([t.strip().upper() for t in tickers if t.strip()]))
+
+    contexts: list[np.ndarray] = []
+    meta: list[tuple[str, dict[str, object], float]] = []
+    for sym in unique:
+        try:
+            df = fetch_live_ohlcv(sym, interval="1d", period="5y", auto_adjust=True)
+            close = df["close"].astype(float)
+            lr = np.log(close / close.shift(1)).dropna()
+            if len(lr) < 60:
+                continue
+            beh = analyze_asset_behavior(df, interval="1d")
+            live_p, _ = fetch_realtime_quote(sym, fallback=float(beh["last_price"]))
+            contexts.append(lr.to_numpy(dtype=np.float32)[-512:])
+            meta.append((sym, beh, live_p if live_p > 0 else float(beh["last_price"])))
+        except Exception:
+            continue
+
+    if not contexts or total_capital <= 0:
+        return reg, [], round(max(total_capital, 0.0), 2), []
+
+    fc = forecaster.predict_batch(contexts=contexts, horizon=horizon_days)
+    z90 = 1.2815515655446004
+    raw_w = np.zeros(len(meta), dtype=np.float64)
+    scored_rows: list[dict[str, Any]] = []
+
+    spy_pred_v = 15.0
+    for idx, (sym, beh, live_p) in enumerate(meta):
+        pt = fc.point[idx]
+        qs = fc.quantiles[idx]
+        cone = compute_implied_price_cone(live_p, pt, qs)
+        end_mid = float(cone["mid"][-1])
+        end_lo = float(cone["lo10"][-1])
+        end_hi = float(cone["hi90"][-1])
+        proj = ((end_mid / live_p) - 1.0) * 100.0
+        lo_p = ((end_lo / live_p) - 1.0) * 100.0
+        hi_p = ((end_hi / live_p) - 1.0) * 100.0
+        rr = max(hi_p, 0.01) / max(abs(min(lo_p, -0.01)), 0.01)
+        step_sig = float(np.mean((qs[:, 8] - qs[:, 0]) / (2.0 * z90)))
+        pvol = max(step_sig * float(np.sqrt(252.0)) * 100.0, 4.0)
+        if sym == "SPY":
+            spy_pred_v = pvol
+
+        trend_str = str(beh["trend"])
+        is_downtrend = trend_str == "Downtrend"
+        r6m = float(beh.get("ret_6m") or 0.0) / 100.0
+        trend_pts = {"Strong Uptrend": 40.0, "Mild Uptrend": 28.0, "Sideways / Choppy": 14.0, "Downtrend": 0.0}.get(trend_str, 12.0)
+        tfm_pts = (min(20.0, 8.0 + proj * 3.0) if proj > 0 else max(0.0, 8.0 + proj * 2.5))
+        tfm_pts += 15.0 if rr >= 1.15 else (9.0 if rr >= 0.95 else 3.0)
+        mom_pts = 15.0 if r6m > 0 else 5.0
+        vol_pts = 10.0 if pvol < 25.0 else (5.0 if pvol < 40.0 else 0.0)
+        score = min(100.0, max(0.0, trend_pts + tfm_pts + mom_pts + vol_pts))
+
+        is_bond = sym in DEFENSIVE_BOND_TICKERS
+        if reg.regime == "BULL_OFFENSE":
+            if (not is_bond) and (not is_downtrend) and score >= 55.0 and r6m > 0.0:
+                mom_boost = 1.0 + float(np.clip(r6m, 0.0, 1.5))
+                tfm_boost = 1.0 + (0.15 if proj > 0 else 0.0) + (0.10 if rr >= 1.10 else 0.0)
+                raw_w[idx] = (score / 100.0) * mom_boost * tfm_boost / float(np.sqrt(max(pvol, 6.0)))
+        elif reg.regime == "NORMAL_BALANCED":
+            if (not is_downtrend) and score >= 55.0:
+                raw_w[idx] = (reg.target_annual_vol_pct / pvol) * (score / 100.0) * 0.22
+        else:
+            is_haven = is_bond or sym == "GLD"
+            if (trend_str in ("Strong Uptrend", "Mild Uptrend") or is_haven) and score >= 50.0 and (proj > 0.0 or rr >= 1.15):
+                vol_brake = min(1.0, 22.0 / max(spy_pred_v, 1.0))
+                raw_w[idx] = (reg.target_annual_vol_pct / pvol) * (score / 100.0) * 0.14 * vol_brake
+
+        scored_rows.append(
+            {
+                "ticker": sym,
+                "name": asset_name(sym),
+                "live_p": live_p,
+                "end_mid": end_mid,
+                "end_lo": end_lo,
+                "end_hi": end_hi,
+                "score": score,
+                "role": "Defensive Haven" if (is_bond or sym == "GLD") else "Bull Leader",
+            }
+        )
+
+    weights = _cap_and_normalize_weights(
+        raw_w,
+        max_invested=reg.max_invested_pct / 100.0,
+        max_pos=reg.max_position_pct / 100.0,
+        scale_up=(reg.regime == "BULL_OFFENSE"),
+    )
+
+    holdings: list[dict[str, Any]] = []
+    ledger_entries: list[dict[str, Any]] = []
+    deployed = 0.0
+    for idx, w in enumerate(weights):
+        if w < 0.02:
+            continue
+        item = scored_rows[idx]
+        dollars = round(total_capital * float(w), 2)
+        px = float(item["live_p"])
+        if dollars < 25.0 or px <= 0:
+            continue
+        deployed += dollars
+        holdings.append(
+            {
+                "ticker": item["ticker"],
+                "name": item["name"],
+                "role": f"{item['role']} ({reg.regime})",
+                "dollars": dollars,
+                "entry_price": round(px, 2),
+                "shares": round(dollars / px, 6),
+                "stop_loss": round(min(float(item["end_lo"]), px * 0.94), 2),
+                "target_price": round(max(float(item["end_hi"]), px * 1.04), 2),
+            }
+        )
+        ledger_entries.append(
+            {
+                "ticker": item["ticker"],
+                "spot_price": px,
+                "pred_mid": float(item["end_mid"]),
+                "pred_lo10": float(item["end_lo"]),
+                "pred_hi90": float(item["end_hi"]),
+            }
+        )
+
+    cash_reserve = round(max(total_capital - deployed, 0.0), 2)
+    return reg, holdings, cash_reserve, ledger_entries
+
+
+def launch_adaptive_bull_bear_challenge(
+    forecaster: TimesFM2p5Forecaster,
+    initial_capital: float = 10_000.0,
+    duration_days: int = 30,
+    store: ParallelChallengeStore | None = None,
+    ledger: LivePredictionLedger | None = None,
+) -> int:
+    """Create isolated Challenge #5 (Adaptive Bull Offense / Bear Defense) without touching Challenges #1–#4."""
+    st = store or ParallelChallengeStore()
+    led = ledger or LivePredictionLedger()
+    name = f"Challenge #5 · ${initial_capital:,.0f} Adaptive Bull/Bear Leaders"
+    for existing in st.list_raw(status="ACTIVE"):
+        if existing["name"] == name:
+            return int(existing["id"])
+
+    reg, holdings, cash_res, led_entries = compute_adaptive_bull_bear_allocation(
+        forecaster=forecaster,
+        total_capital=initial_capital,
+    )
+    today_s = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    spy_px, _ = fetch_realtime_quote("SPY", fallback=700.0)
+    for le in led_entries:
+        led.log_prediction(
+            ticker=le["ticker"],
+            origin_date=today_s,
+            horizon_days=20,
+            spot_price=le["spot_price"],
+            pred_mid=le["pred_mid"],
+            pred_lo10=le["pred_lo10"],
+            pred_hi90=le["pred_hi90"],
+            source="parallel_adaptive_10k",
+        )
+    cid = st.create_challenge(
+        name=name,
+        asset_class="GROWTH",
+        tracking_mode="BASKET",
+        discord_channel="stock_plans",
+        duration_days=duration_days,
+        initial_capital=initial_capital,
+        cash_reserve=cash_res,
+        benchmark_ticker="SPY",
+        benchmark_start_price=spy_px,
+        holdings=holdings,
+        goal_note=(
+            f"Isolated Regime-Adaptive Bull Offense / Bear Defense experiment (started in {reg.regime}): "
+            "95% in momentum leaders during calm bulls, auto-rotates to 55%+ cash & havens in bear storms."
+        ),
+    )
+    st.record_rebalance(cid, reg.regime, initial_capital, 100.0 if holdings else 0.0, note="Initial launch")
+    return cid
+
+
+def rebalance_adaptive_challenges_if_due(
+    forecaster: TimesFM2p5Forecaster,
+    store: ParallelChallengeStore | None = None,
+    ledger: LivePredictionLedger | None = None,
+    min_days_between_rebalances: int = 5,
+    fee_bps: float = 5.0,
+) -> list[str]:
+    """Rebalance ONLY isolated Adaptive Bull/Bear challenges (asset_class='GROWTH') on regime shifts or every N days."""
+    st = store or ParallelChallengeStore()
+    led = ledger or LivePredictionLedger()
+    raw_active = [
+        r
+        for r in st.list_raw(status="ACTIVE")
+        if str(r.get("asset_class", "")).upper() == "GROWTH"
+        and str(r.get("tracking_mode", "")).upper() == "BASKET"
+        and "adaptive" in str(r.get("name", "")).lower()
+    ]
+    if not raw_active:
+        return []
+
+    today = datetime.now(timezone.utc).date()
+    today_s = today.isoformat()
+    vix = evaluate_vix_regime()
+    live_reg = evaluate_live_market_regime(vix_level=vix.vix_level)
+    notes: list[str] = []
+
+    eval_map = {e.id: e for e in evaluate_all_challenges(store=st, status_filter="ACTIVE")}
+    for r in raw_active:
+        cid = int(r["id"])
+        last = st.get_last_rebalance(cid)
+        regime_changed = last is not None and str(last.get("regime", "")) != live_reg.regime
+        days_since = 999
+        if last and last.get("rebal_date"):
+            try:
+                days_since = (today - date.fromisoformat(str(last["rebal_date"]))).days
+            except Exception:
+                days_since = 999
+        if not regime_changed and days_since < min_days_between_rebalances:
+            continue
+
+        ev = eval_map.get(cid)
+        cur_eq = float(ev.current_value) if ev is not None else float(r["initial_capital"])
+        reg, new_holdings, new_cash, led_entries = compute_adaptive_bull_bear_allocation(
+            forecaster=forecaster,
+            total_capital=cur_eq,
+        )
+        old_w = {str(h["ticker"]).upper(): float(h.get("value") or h.get("dollars") or 0.0) / max(cur_eq, 1e-6) for h in (ev.holdings if ev else [])}
+        new_w = {str(h["ticker"]).upper(): float(h["dollars"]) / max(cur_eq, 1e-6) for h in new_holdings}
+        all_syms = set(old_w) | set(new_w)
+        turnover_frac = sum(abs(new_w.get(s, 0.0) - old_w.get(s, 0.0)) for s in all_syms)
+        if not regime_changed and turnover_frac < 0.06:
+            st.record_rebalance(cid, reg.regime, cur_eq, turnover_frac * 100.0, note="Skipped (drift < 6%)")
+            continue
+
+        # Deduct realistic friction from cash reserve
+        fee_dollars = round(cur_eq * turnover_frac * (fee_bps / 10_000.0), 2)
+        adj_cash = round(max(new_cash - fee_dollars, 0.0), 2)
+        st.update_basket_holdings(cid, new_holdings, adj_cash)
+        reason = f"Regime shift -> {reg.regime}" if regime_changed else f"Scheduled {days_since}d rebalance ({reg.regime})"
+        st.record_rebalance(cid, reg.regime, cur_eq, turnover_frac * 100.0, note=reason)
+        for le in led_entries:
+            led.log_prediction(
+                ticker=le["ticker"],
+                origin_date=today_s,
+                horizon_days=20,
+                spot_price=le["spot_price"],
+                pred_mid=le["pred_mid"],
+                pred_lo10=le["pred_lo10"],
+                pred_hi90=le["pred_hi90"],
+                source="parallel_adaptive_10k",
+            )
+        notes.append(f"Challenge #{cid} rebalanced ({reason}, turnover {turnover_frac * 100:.1f}%, {len(new_holdings)} holdings)")
+    return notes
 
 
 def dispatch_all_parallel_challenges_to_discord(

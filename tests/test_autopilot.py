@@ -949,3 +949,74 @@ def test_incident_health_summary_returns_latest_open_title(tmp_path: Path) -> No
     assert "NVDA" in h["latest_title"]
 
 
+def test_market_regime_classifier_and_adaptive_weight_waterfill() -> None:
+    import numpy as np
+    from src.backtest.portfolio_backtest import _cap_and_normalize_weights
+    from src.trading.market_shields import classify_market_regime
+
+    bull = classify_market_regime(spy_price=600.0, spy_ma50=580.0, spy_ma200=540.0, spy_ann_vol_20d_pct=12.5, vix_level=14.0)
+    assert bull.regime == "BULL_OFFENSE"
+    assert bull.max_invested_pct == 95.0
+    assert bull.allow_defensive_bonds is False
+
+    bear = classify_market_regime(spy_price=500.0, spy_ma50=530.0, spy_ma200=540.0, spy_ann_vol_20d_pct=28.0, vix_level=29.0)
+    assert bear.regime == "BEAR_DEFENSE"
+    assert bear.max_invested_pct == 45.0
+    assert bear.allow_defensive_bonds is True
+
+    norm = classify_market_regime(spy_price=570.0, spy_ma50=575.0, spy_ma200=540.0, spy_ann_vol_20d_pct=17.0, vix_level=18.0)
+    assert norm.regime == "NORMAL_BALANCED"
+
+    # Water-filling respects per-asset 35% cap while still scaling up to 95% total in Bull Offense
+    w = _cap_and_normalize_weights(np.array([10.0, 2.0, 2.0, 1.0]), max_invested=0.95, max_pos=0.35, scale_up=True)
+    assert np.max(w) <= 0.35 + 1e-9
+    assert abs(float(np.sum(w)) - 0.95) < 1e-6
+
+
+def test_isolated_challenge_5_does_not_touch_other_challenges(tmp_path: Path, monkeypatch) -> None:
+    import src.trading.parallel_challenges as pc
+    from src.trading.market_shields import MarketRegimeProfile, VixRegimeReport
+
+    store = pc.ParallelChallengeStore(db_path=tmp_path / "par5.db")
+    ledger = LivePredictionLedger(db_path=tmp_path / "led5.db")
+
+    # Existing Challenge #2 (control) must remain completely untouched
+    c2_id = store.create_challenge(
+        name="Challenge #2 · $1,000 Balanced ETF",
+        asset_class="STOCKS",
+        tracking_mode="BASKET",
+        discord_channel="stock_plans",
+        duration_days=90,
+        initial_capital=1_000.0,
+        benchmark_ticker="SPY",
+        benchmark_start_price=700.0,
+        holdings=[{"ticker": "SPY", "dollars": 1_000.0, "entry_price": 700.0, "shares": 1.428}],
+    )
+
+    bull_prof = MarketRegimeProfile("BULL_OFFENSE", 95.0, 35.0, 24.0, False, "Bull")
+    monkeypatch.setattr(pc, "fetch_realtime_quote", lambda sym, fallback=0.0: (700.0 if sym == "SPY" else 150.0, "test"))
+    monkeypatch.setattr(pc, "evaluate_vix_regime", lambda: VixRegimeReport(14.0, 4.0, "CALM_BULL", 1.0, "calm"))
+    monkeypatch.setattr(pc, "evaluate_live_market_regime", lambda vix_level=None: bull_prof)
+    monkeypatch.setattr(
+        pc,
+        "compute_adaptive_bull_bear_allocation",
+        lambda forecaster, total_capital, **kw: (
+            bull_prof,
+            [{"ticker": "NVDA", "name": "NVIDIA", "role": "Bull Leader", "dollars": total_capital * 0.95, "entry_price": 150.0, "shares": (total_capital * 0.95) / 150.0}],
+            round(total_capital * 0.05, 2),
+            [{"ticker": "NVDA", "spot_price": 150.0, "pred_mid": 160.0, "pred_lo10": 140.0, "pred_hi90": 175.0}],
+        ),
+    )
+
+    c5_id = pc.launch_adaptive_bull_bear_challenge(forecaster=None, initial_capital=10_000.0, store=store, ledger=ledger)
+    assert c5_id != c2_id
+    raw_all = {r["id"]: r for r in store.list_raw()}
+    assert raw_all[c5_id]["asset_class"] == "GROWTH"
+    assert raw_all[c5_id]["cash_reserve"] == 500.0
+    # Control Challenge #2 untouched
+    assert raw_all[c2_id]["holdings"][0]["ticker"] == "SPY"
+    assert store.get_last_rebalance(c2_id) is None
+    assert store.get_last_rebalance(c5_id)["regime"] == "BULL_OFFENSE"
+
+
+

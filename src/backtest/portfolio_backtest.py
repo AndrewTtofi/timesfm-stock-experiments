@@ -9,6 +9,7 @@ import pandas as pd
 from src.data.loader import fetch_ohlcv
 from src.evaluation.significance import block_bootstrap_sharpe_diff
 from src.models.timesfm_2p5 import TimesFM2p5Forecaster
+from src.trading.market_shields import DEFENSIVE_BOND_TICKERS, classify_market_regime
 
 
 @dataclass
@@ -19,6 +20,38 @@ class PortfolioBacktestResult:
     tickers: list[str]
     start_date: str
     end_date: str
+
+
+def _cap_and_normalize_weights(raw_w: np.ndarray, max_invested: float, max_pos: float, scale_up: bool = False) -> np.ndarray:
+    """Distribute weights under per-asset cap and total invested cap (optionally scaling up in Bull Offense)."""
+    w = np.maximum(np.asarray(raw_w, dtype=np.float64), 0.0).copy()
+    s = float(np.sum(w))
+    if s <= 1e-12 or max_invested <= 0.0:
+        return np.zeros_like(w)
+    if not scale_up and s <= max_invested:
+        return np.minimum(w, max_pos)
+    target_total = min(max_invested, float(np.count_nonzero(w > 0) * max_pos))
+    if not scale_up:
+        target_total = min(s, target_total)
+    # Iterative water-filling under per-asset max_pos cap
+    out = np.zeros_like(w)
+    free = w > 0
+    remaining = target_total
+    for _ in range(len(w) + 1):
+        free_sum = float(np.sum(w[free]))
+        if free_sum <= 1e-12 or remaining <= 1e-9:
+            break
+        proposal = w[free] * (remaining / free_sum)
+        over = proposal > max_pos
+        if not np.any(over):
+            out[free] = proposal
+            break
+        free_idx = np.flatnonzero(free)
+        capped_idx = free_idx[over]
+        out[capped_idx] = max_pos
+        free[capped_idx] = False
+        remaining = max(0.0, target_total - float(np.sum(out)))
+    return out
 
 
 def _portfolio_metrics(
@@ -135,10 +168,13 @@ def run_trade_desk_portfolio_backtest(
     if on_progress:
         on_progress(0.88, "Simulating strict walk-forward portfolio & benchmarks...")
 
-    # Precompute strictly causal moving averages & 6M momentum
+    # Precompute strictly causal moving averages, 6M momentum & SPY realized volatility
     ma50_df = close_df[unique].rolling(50).mean()
     ma200_df = close_df[unique].rolling(200).mean()
     ret6m_df = close_df[unique].pct_change(126)
+    spy_ma50_s = close_df["SPY"].rolling(50).mean()
+    spy_ma200_s = close_df["SPY"].rolling(200).mean()
+    spy_vol20_s = log_ret_df["SPY"].rolling(20).std() * np.sqrt(252.0) * 100.0
 
     # Simulate day-by-day strictly forward from first_origin + 1 to n_days - 1
     eval_start = first_origin + 1
@@ -148,6 +184,8 @@ def run_trade_desk_portfolio_backtest(
     rebal_lookup = {idx: pos for pos, idx in enumerate(rebalance_indices)}
     n_assets = len(unique)
     curr_weights = np.zeros(n_assets, dtype=np.float64)
+    adapt_weights = np.zeros(n_assets, dtype=np.float64)
+    prev_regime = ""
     max_invested = max(0.0, 1.0 - min_cash_reserve_pct / 100.0)
     max_pos = max_position_pct / 100.0
     fee_rate = cost_bps / 10_000.0
@@ -155,14 +193,27 @@ def run_trade_desk_portfolio_backtest(
     td_net_rets = np.zeros(n_eval, dtype=np.float64)
     cash_hist = np.zeros(n_eval, dtype=np.float64)
     turnovers = np.zeros(n_eval, dtype=np.float64)
+    adapt_net_rets = np.zeros(n_eval, dtype=np.float64)
+    adapt_cash_hist = np.zeros(n_eval, dtype=np.float64)
+    adapt_turnovers = np.zeros(n_eval, dtype=np.float64)
     weight_records: list[dict[str, object]] = []
 
     for d_i, t_day in enumerate(range(eval_start, n_days)):
         origin = t_day - 1  # Decision made strictly at close of day t_day - 1 BEFORE t_day return occurs
         cost_today = 0.0
+        adapt_cost_today = 0.0
         if origin in rebal_lookup:
             r_pos = rebal_lookup[origin]
             raw_w = np.zeros(n_assets, dtype=np.float64)
+            adapt_raw_w = np.zeros(n_assets, dtype=np.float64)
+
+            spy_p = float(close_df["SPY"].iloc[origin])
+            spy_m50 = float(spy_ma50_s.iloc[origin])
+            spy_m200 = float(spy_ma200_s.iloc[origin])
+            spy_v20 = float(spy_vol20_s.iloc[origin]) if pd.notna(spy_vol20_s.iloc[origin]) else 15.0
+            reg = classify_market_regime(spy_p, spy_m50, spy_m200, spy_v20)
+            spy_pred_v = float(pred_vol_pct["SPY"][r_pos]) if "SPY" in pred_vol_pct else spy_v20
+
             for a_i, sym in enumerate(unique):
                 p = float(close_df[sym].iloc[origin])
                 m50 = float(ma50_df[sym].iloc[origin])
@@ -193,6 +244,24 @@ def run_trade_desk_portfolio_backtest(
                     w = (target_annual_vol_pct / pvol) * (score / 100.0) * 0.18
                     raw_w[a_i] = min(w, max_pos)
 
+                # Regime-Adaptive Bull Offense / Bear Defense weighting (strictly causal)
+                is_bond = sym in DEFENSIVE_BOND_TICKERS
+                if reg.regime == "BULL_OFFENSE":
+                    if (not is_bond) and (not is_downtrend) and score >= 55.0 and r6m > 0.0:
+                        # Relative-strength momentum tilt with gentle sqrt-vol dampening so leaders lead!
+                        mom_boost = 1.0 + float(np.clip(r6m, 0.0, 1.5))
+                        tfm_boost = 1.0 + (0.15 if proj > 0 else 0.0) + (0.10 if rr >= 1.10 else 0.0)
+                        adapt_raw_w[a_i] = (score / 100.0) * mom_boost * tfm_boost / np.sqrt(max(pvol, 6.0))
+                elif reg.regime == "NORMAL_BALANCED":
+                    if (not is_downtrend) and score >= 55.0:
+                        adapt_raw_w[a_i] = (reg.target_annual_vol_pct / pvol) * (score / 100.0) * 0.22
+                else:
+                    # BEAR_DEFENSE: strict capital preservation (uptrending havens or positive-skew leaders)
+                    is_haven = is_bond or sym == "GLD"
+                    if (p > m50 or is_haven) and score >= 50.0 and (proj > 0.0 or rr >= 1.15):
+                        vol_brake = min(1.0, 22.0 / max(spy_pred_v, 1.0))
+                        adapt_raw_w[a_i] = (reg.target_annual_vol_pct / pvol) * (score / 100.0) * 0.14 * vol_brake
+
             s_raw = float(np.sum(raw_w))
             target_w = raw_w * (max_invested / s_raw) if (s_raw > max_invested and s_raw > 0) else raw_w
             target_w = np.minimum(target_w, max_pos)
@@ -201,6 +270,19 @@ def run_trade_desk_portfolio_backtest(
             cost_today = turnover * fee_rate
             turnovers[d_i] = turnover
             curr_weights = target_w
+
+            adapt_target_w = _cap_and_normalize_weights(
+                adapt_raw_w,
+                max_invested=reg.max_invested_pct / 100.0,
+                max_pos=reg.max_position_pct / 100.0,
+                scale_up=(reg.regime == "BULL_OFFENSE"),
+            )
+            adapt_drift = float(np.sum(np.abs(adapt_target_w - adapt_weights)))
+            if adapt_drift >= 0.06 or reg.regime != prev_regime:
+                adapt_cost_today = adapt_drift * fee_rate
+                adapt_turnovers[d_i] = adapt_drift
+                adapt_weights = adapt_target_w
+                prev_regime = reg.regime
 
             rec: dict[str, object] = {"date": dates[origin], "cash_pct": round((1.0 - float(np.sum(curr_weights))) * 100.0, 1)}
             for a_i, sym in enumerate(unique):
@@ -212,10 +294,17 @@ def run_trade_desk_portfolio_backtest(
         td_net_rets[d_i] = port_ret
         cash_hist[d_i] = (1.0 - float(np.sum(curr_weights))) * 100.0
 
+        adapt_ret = float(np.dot(adapt_weights, day_asset_rets)) - adapt_cost_today
+        adapt_net_rets[d_i] = adapt_ret
+        adapt_cash_hist[d_i] = (1.0 - float(np.sum(adapt_weights))) * 100.0
+
         # Drift weights organically between rebalances
         gross_growth = 1.0 + port_ret
         if gross_growth > 1e-6:
             curr_weights = curr_weights * (1.0 + day_asset_rets) / gross_growth
+        adapt_growth = 1.0 + adapt_ret
+        if adapt_growth > 1e-6:
+            adapt_weights = adapt_weights * (1.0 + day_asset_rets) / adapt_growth
 
     # Benchmarks over exact same eval_dates
     spy_rets = simple_ret_df["SPY"].iloc[eval_start:].to_numpy(dtype=np.float64)
@@ -226,6 +315,7 @@ def run_trade_desk_portfolio_backtest(
     curves = pd.DataFrame(
         {
             "date": eval_dates,
+            "TimesFM Adaptive Bull/Bear": np.cumprod(1.0 + adapt_net_rets),
             "TimesFM Trade Desk": np.cumprod(1.0 + td_net_rets),
             "100% SPY (Buy & Hold)": np.cumprod(1.0 + spy_rets),
             "60/40 Balanced (SPY/TLT)": np.cumprod(1.0 + b6040_rets),
@@ -234,7 +324,9 @@ def run_trade_desk_portfolio_backtest(
     )
 
     ann_turnover = float(np.sum(turnovers) / max(n_eval / 252.0, 1.0 / 252.0))
+    adapt_ann_turnover = float(np.sum(adapt_turnovers) / max(n_eval / 252.0, 1.0 / 252.0))
     summary_rows = [
+        _portfolio_metrics("TimesFM Adaptive Bull/Bear", adapt_net_rets, spy_rets, avg_cash_pct=float(np.mean(adapt_cash_hist)), annual_turnover=adapt_ann_turnover),
         _portfolio_metrics("TimesFM Trade Desk", td_net_rets, spy_rets, avg_cash_pct=float(np.mean(cash_hist)), annual_turnover=ann_turnover),
         _portfolio_metrics("100% SPY (Buy & Hold)", spy_rets, spy_rets, avg_cash_pct=0.0, annual_turnover=0.0),
         _portfolio_metrics("60/40 Balanced (SPY/TLT)", b6040_rets, spy_rets, avg_cash_pct=0.0, annual_turnover=0.2),
