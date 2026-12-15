@@ -32,6 +32,7 @@ CHANNEL_PERSONAS: dict[str, tuple[str, str]] = {
     "code_updates": ("Sentinel AI · Code Updates", "sentinel_code_updates.png"),
     "bug_reports": ("Sentinel AI · Bug Fixes", "sentinel_bug_reports.png"),
     "system_bugs": ("Sentinel AI · Bug Watch", "sentinel_system_bugs.png"),
+    "announcements": ("Sentinel AI · Announcements", "sentinel_announcements.png"),
 }
 
 

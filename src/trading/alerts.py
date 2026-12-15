@@ -29,6 +29,7 @@ ALERT_CHANNELS: dict[str, str] = {
     "system_bugs": "#bug-reports: captured runtime bugs & error incidents (falls back to #market-alerts if unmapped)",
     "code_updates": "#code-updates: commits, features, fixes and deploy notes",
     "bug_reports": "#bug-reports: bug reports and repro steps",
+    "announcements": "#announcements: major launches, new challenges, and milestones",
 }
 
 
