@@ -17,7 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /workspace
 
-# Install PyTorch first from cu128 index for RTX 5080 (Blackwell sm_120) support
+# Install PyTorch first from cu128 index for modern NVIDIA GPU (including Blackwell / sm_120) support
 RUN pip install --upgrade pip && \
     pip install torch --index-url "${PYTORCH_INDEX_URL}"
 

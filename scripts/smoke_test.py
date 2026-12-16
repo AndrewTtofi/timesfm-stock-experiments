@@ -24,7 +24,7 @@ def main() -> None:
         cap = torch.cuda.get_device_capability(0)
         print(f"GPU device      : {device_name} (compute capability {cap[0]}.{cap[1]})")
         print(f"Compiled archs  : {torch.cuda.get_arch_list()}")
-        # Quick GPU matmul test to confirm native kernel support (e.g. sm_120 on RTX 5080)
+        # Quick GPU matmul test to confirm native kernel support (e.g. Blackwell sm_120)
         a = torch.randn(256, 256, device="cuda")
         b = a @ a.T
         torch.cuda.synchronize()

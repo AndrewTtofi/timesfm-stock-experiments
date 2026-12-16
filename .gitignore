@@ -11,10 +11,11 @@ __pycache__/
 venv/
 env/
 
-# Environment secrets
+# Environment secrets & local session notes
 .env
 .env.*
 !.env.example
+SESSION_HANDOFF.md
 
 # Cached market data, logs, and generated experiment outputs/plots
 /data/

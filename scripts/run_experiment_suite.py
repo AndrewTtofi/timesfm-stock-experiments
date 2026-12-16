@@ -525,7 +525,7 @@ def orchestrate(args: argparse.Namespace) -> int:
                     {
                         "title": f"🚀 Experiment sweep {sweep_id} started",
                         "description": (
-                            f"{len(wf)} walk-forward experiments + {len(desks)} desk jobs running in parallel on the RTX 5080 "
+                            f"{len(wf)} walk-forward experiments + {len(desks)} desk jobs running in parallel on the local GPU "
                             f"({args.workers} at a time).\n{listing}"
                         )[:4000],
                         "color": 0x6366F1,

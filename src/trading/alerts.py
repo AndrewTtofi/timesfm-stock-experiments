@@ -86,7 +86,13 @@ def save_alert_settings(
             "telegram_chat_id": telegram_chat_id.strip(),
         }
     )
-    ALERT_SETTINGS_PATH.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    tmp = ALERT_SETTINGS_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, ALERT_SETTINGS_PATH)
 
 
 def format_suggestions_message(
@@ -461,7 +467,7 @@ def send_discord_test_message(webhook_url: str) -> str:
             {
                 "title": "✅ Sentinel AI Discord Alerts Connected!",
                 "description": (
-                    "Your local **Sentinel AI** container on your RTX 5080 is now connected to this channel. "
+                    "Your local **Sentinel AI** container is now connected to this channel. "
                     "Trade recommendations, stop-loss alerts, and scheduled paper digests will post here."
                 ),
                 "color": 0x10B981,

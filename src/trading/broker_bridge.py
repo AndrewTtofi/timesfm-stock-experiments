@@ -87,6 +87,10 @@ def save_broker_keys(
     }
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
     os.replace(tmp, p)
 
 

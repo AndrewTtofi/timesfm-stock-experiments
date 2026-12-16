@@ -552,7 +552,7 @@ def render_experiments_tab(
         if get_forecaster_fn is None:
             st.error("Forecaster not available in this view.")
         else:
-            with st.spinner("Launching all 4 parallel challenges on RTX 5080 GPU & posting to Discord channels..."):
+            with st.spinner("Launching all 4 parallel challenges on local GPU & posting to Discord channels..."):
                 new_ids = launch_full_parallel_suite(get_forecaster_fn(), store=p_store)
                 dispatch_all_parallel_challenges_to_discord("Parallel Suite Launched", store=p_store)
             st.success(f"Parallel suite active ({len(new_ids)} new challenge(s) launched) and posted across your Discord channels!")

@@ -37,7 +37,7 @@ services:
     working_dir: /workspace
     shm_size: "4gb"
     ports:
-      - "8501:8501"
+      - "127.0.0.1:8501:8501"
     environment:
       - HF_HOME=/root/.cache/huggingface
       - HF_TOKEN=${HF_TOKEN:-}

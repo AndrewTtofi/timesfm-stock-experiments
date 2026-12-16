@@ -575,7 +575,7 @@ def _render_stocks_planner(
         type="primary",
         width="stretch",
         key="pl_generate_btn",
-        help="Fetches live Yahoo Finance prices, runs TimesFM 2.5 on your RTX 5080 across all candidate assets, and simulates 1,500 correlated paths for each of the 3 plans.",
+        help="Fetches live Yahoo Finance prices, runs TimesFM 2.5 on your local GPU/CPU across all candidate assets, and simulates 1,500 correlated paths for each of the 3 plans.",
     ):
         forecaster = get_forecaster_fn()
         with st.spinner("Analyzing live markets with TimesFM 2.5 on GPU & building your 3 tailored plans..."):
