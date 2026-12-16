@@ -74,6 +74,10 @@ Hugging Face model weights are stored in the named Docker volume `timesfm_hf_cac
 docker compose down -v
 ```
 
+## Contributing
+
+Contributions are welcome! Whether you want to report a bug, add forecasting baselines, strengthen risk guards, or improve the dashboard, please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening an issue or pull request.
+
 ## License
 
 Licensed under the [Apache License 2.0](LICENSE).
